@@ -100,6 +100,8 @@ interface FactorySettings {
   OPENAI_BASE_URL: string;
   has_openai_api_key: boolean;
   openai_api_key_masked: string;
+  api_key_pool_size?: number;
+  api_key_pool_masked?: string[];
   MODEL_PROFILE: string;
   DESIGN_MODEL: string;
   MAIN_MODEL: string;
@@ -122,10 +124,23 @@ interface FactorySettings {
   AUTO_ZIP: boolean;
   AUTO_GIT_PUSH: boolean;
   CUSTOM_GRADE_CMD: string;
+  BUILD_TEAM_MODE?: string;
+  MUTATION_KILL_FLOOR?: number;
+  BLIND_PASS_THRESHOLD?: number;
+  CRITIC_PASS_THRESHOLD?: number;
+  STALL_TIMEOUT_SEC?: number;
+  FACTORY_MOCK_LLM?: boolean;
+}
+
+interface PreflightInfo {
+  ok: boolean;
+  mode: string;
+  detail: string;
 }
 
 interface StatusPayload {
   batch: BatchRecord | null;
+  preflight?: PreflightInfo;
   worker: {
     active: boolean;
     status_label: string;
@@ -160,6 +175,8 @@ interface CandidateDetailPayload {
   console_logs: LogEntry[];
   oracle_run: Record<string, unknown> | null;
   nop_run: Record<string, unknown> | null;
+  oracle_runs?: Array<Record<string, unknown>>;
+  nop_runs?: Array<Record<string, unknown>>;
   blind_scoreboard: Array<Record<string, unknown>>;
   critic_runs: Array<Record<string, unknown>>;
   proxy_results: Array<Record<string, unknown>>;
@@ -167,6 +184,10 @@ interface CandidateDetailPayload {
   frozen_hashes: Record<string, string>;
   ranking_breakdown: Record<string, unknown>;
   retirement_dossier: Record<string, unknown>;
+  step_timings_ms?: Record<string, number>;
+  fixture_results?: { passed?: boolean; fixtures?: Array<Record<string, unknown>> };
+  auditor_results?: Record<string, unknown>;
+  qc_evidence?: Record<string, unknown>;
   package_files: Array<{ path: string; bytes: number }>;
   diagnostics: Array<Record<string, unknown>>;
   interventions: InterventionRow[];
@@ -247,10 +268,16 @@ export default function App() {
   const [repoName, setRepoName] = useState('harbor-tasks');
   const [modelProfile, setModelProfile] = useState('sensenova-6.8');
   const [customGradeCmd, setCustomGradeCmd] = useState('');
+  const [buildTeamMode, setBuildTeamMode] = useState('parallel');
+  const [mutationKillFloor, setMutationKillFloor] = useState(0.67);
+  const [blindPassThreshold, setBlindPassThreshold] = useState(0.34);
+  const [stallTimeoutSec, setStallTimeoutSec] = useState(300);
+  const [confirmReset, setConfirmReset] = useState(false);
 
   // Settings form state
   const [baseUrl, setBaseUrl] = useState('https://token.sensenova.ai/v1');
   const [apiKeyInput, setApiKeyInput] = useState('');
+  const [apiKeysInput, setApiKeysInput] = useState('');
   const [designModel, setDesignModel] = useState('sensenova-6.8-flash');
   const [mainModel, setMainModel] = useState('sensenova-6.8-flash');
   const [testModel, setTestModel] = useState('sensenova-6.8-flash');
@@ -261,6 +288,7 @@ export default function App() {
   const [autoPkg, setAutoPkg] = useState(true);
   const [autoZip, setAutoZip] = useState(true);
   const [autoPush, setAutoPush] = useState(false);
+  const [mockLlm, setMockLlm] = useState(false);
   // Ref avoids stale closure: status poll runs on an interval and must NOT
   // overwrite local edits every 2.5s after the first settings hydrate.
   const formHydratedRef = useRef(false);
@@ -286,6 +314,10 @@ export default function App() {
     setRepoName(s.REPOSITORY_NAME || 'harbor-tasks');
     setModelProfile(s.MODEL_PROFILE || 'sensenova-6.8');
     setCustomGradeCmd(s.CUSTOM_GRADE_CMD || '');
+    setBuildTeamMode(s.BUILD_TEAM_MODE || 'parallel');
+    setMutationKillFloor(s.MUTATION_KILL_FLOOR ?? 0.67);
+    setBlindPassThreshold(s.BLIND_PASS_THRESHOLD ?? 0.34);
+    setStallTimeoutSec(s.STALL_TIMEOUT_SEC ?? 300);
 
     setBaseUrl(s.OPENAI_BASE_URL || 'https://token.sensenova.ai/v1');
     setDesignModel(s.DESIGN_MODEL || 'sensenova-6.8-flash');
@@ -299,6 +331,7 @@ export default function App() {
     setAutoPkg(Boolean(s.AUTO_PACKAGE));
     setAutoZip(Boolean(s.AUTO_ZIP));
     setAutoPush(Boolean(s.AUTO_GIT_PUSH));
+    setMockLlm(Boolean(s.FACTORY_MOCK_LLM));
   };
 
   const fetchDetail = async (taskId: string) => {
@@ -380,6 +413,10 @@ export default function App() {
     REPOSITORY_NAME: repoName,
     MODEL_PROFILE: modelProfile,
     CUSTOM_GRADE_CMD: customGradeCmd,
+    BUILD_TEAM_MODE: buildTeamMode,
+    MUTATION_KILL_FLOOR: mutationKillFloor,
+    BLIND_PASS_THRESHOLD: blindPassThreshold,
+    STALL_TIMEOUT_SEC: stallTimeoutSec,
   });
 
   const postAction = async (url: string, body?: unknown) => {
@@ -443,11 +480,8 @@ export default function App() {
     }
   };
 
-  const handleReset = async () => {
-    const ok = window.confirm(
-      'Reset stops Autopilot and deletes ALL candidates from the board (including QUALIFIED). Continue?',
-    );
-    if (!ok) return;
+  const handleResetConfirmed = async () => {
+    setConfirmReset(false);
     try {
       const d = (await postAction('/api/autopilot/reset')) as {
         removed?: number;
@@ -487,7 +521,7 @@ export default function App() {
           : prev,
       );
       notify(
-        `Reset done — removed ${d.removed ?? 0} candidate(s). Board empty (${d.tasks_remaining ?? 0} left).`,
+        `Reset done — removed ${d.removed ?? 0} candidate(s). Board empty (${d.tasks_remaining ?? 0} left); learned patterns preserved.`,
       );
       await refreshStatus();
     } catch (e) {
@@ -501,6 +535,7 @@ export default function App() {
         ...buildLaunchBody(),
         OPENAI_BASE_URL: baseUrl,
         OPENAI_API_KEY: apiKeyInput,
+        OPENAI_API_KEYS: apiKeysInput,
         DESIGN_MODEL: designModel,
         MAIN_MODEL: mainModel,
         TEST_AGENT_MODEL: testModel,
@@ -509,8 +544,10 @@ export default function App() {
         AUTO_PACKAGE: autoPkg,
         AUTO_ZIP: autoZip,
         AUTO_GIT_PUSH: autoPush,
+        FACTORY_MOCK_LLM: mockLlm,
       });
       setApiKeyInput('');
+      setApiKeysInput('');
       // Keep the values the user just saved; do not re-clobber from poll.
       formHydratedRef.current = true;
       notify('Saved .env Autopilot configuration.');
@@ -580,14 +617,34 @@ export default function App() {
             >
               <Square className="w-3.5 h-3.5" /> Stop
             </button>
-            <button
-              type="button"
-              onClick={handleReset}
-              data-testid="button-reset-autopilot"
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#141c2c] hover:bg-rose-500/20 border border-[#233047] hover:border-rose-500/50 text-[#c9d4e5] hover:text-rose-200 font-semibold text-xs cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" /> Reset
-            </button>
+            {!confirmReset ? (
+              <button
+                type="button"
+                onClick={() => setConfirmReset(true)}
+                data-testid="button-reset-autopilot"
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#141c2c] hover:bg-rose-500/20 border border-[#233047] hover:border-rose-500/50 text-[#c9d4e5] hover:text-rose-200 font-semibold text-xs cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Reset
+              </button>
+            ) : (
+              <span className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={handleResetConfirmed}
+                  data-testid="button-confirm-reset"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs cursor-pointer"
+                >
+                  Confirm Reset
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmReset(false)}
+                  className="px-2 py-1.5 rounded-md bg-[#141c2c] border border-[#233047] text-[#8b9bb4] text-xs cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </span>
+            )}
             <a
               href="/api/export"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#141c2c] hover:bg-[#1b263b] border border-[#233047] text-[#e6edf7] font-semibold text-xs"
@@ -649,11 +706,30 @@ export default function App() {
           ))}
         </div>
 
+        {/* INFRA PREFLIGHT BANNER */}
+        {statusData?.preflight && !statusData.preflight.ok && (
+          <div className="mb-4 p-3 rounded-lg border border-rose-500/40 bg-rose-500/10 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-rose-200 text-xs font-mono">
+              {statusData.preflight.detail}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setCustomGradeCmd('python3 engine/local_grader.py {task_dir} {agent_mode}');
+                notify('Filled local Harbor-compatible grader command — click Start or Save.');
+              }}
+              className="px-3 py-1 rounded bg-rose-500 text-white font-bold text-xs cursor-pointer"
+            >
+              Use Local Grader Cmd
+            </button>
+          </div>
+        )}
+
         {/* KEY WARNING IF UNCONFIGURED */}
         {statusData && !statusData.settings?.has_openai_api_key && (
           <div className="mb-4 p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3">
             <span className="text-amber-200 text-xs">
-              Configure <strong>OPENAI_API_KEY</strong> in Models &amp; Env Settings before clicking{' '}
+              Configure <strong>OPENAI_API_KEY / OPENAI_API_KEYS</strong> in Models &amp; Env Settings before clicking{' '}
               <strong>Start 24/7 Autopilot</strong>.
             </span>
             <button
@@ -849,6 +925,53 @@ export default function App() {
                     className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs"
                   />
                 </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">Team Mode</label>
+                  <select
+                    value={buildTeamMode}
+                    onChange={(e) => setBuildTeamMode(e.target.value)}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="parallel">parallel</option>
+                    <option value="swarm">swarm</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">Kill Floor</label>
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0.3}
+                    max={1}
+                    value={mutationKillFloor}
+                    onChange={(e) => setMutationKillFloor(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">Blind Cap</label>
+                  <input
+                    type="number"
+                    step={0.05}
+                    min={0}
+                    max={1}
+                    value={blindPassThreshold}
+                    onChange={(e) => setBlindPassThreshold(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">Stall Sec</label>
+                  <input
+                    type="number"
+                    step={30}
+                    min={60}
+                    max={3600}
+                    value={stallTimeoutSec}
+                    onChange={(e) => setStallTimeoutSec(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
               </div>
 
               <div className="flex flex-wrap gap-2 mt-4">
@@ -873,13 +996,23 @@ export default function App() {
                 >
                   Resume Interrupted Batch
                 </button>
-                <button
-                  type="button"
-                  onClick={handleReset}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#141c2c] border border-[#233047] hover:border-rose-500/50 text-[#c9d4e5] hover:text-rose-200 font-semibold text-xs cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" /> Reset Stuck Candidates
-                </button>
+                {!confirmReset ? (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmReset(true)}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#141c2c] border border-[#233047] hover:border-rose-500/50 text-[#c9d4e5] hover:text-rose-200 font-semibold text-xs cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" /> Reset Stuck Candidates
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleResetConfirmed}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-bold text-xs cursor-pointer"
+                  >
+                    Confirm Wipe Board (Keep Patterns)
+                  </button>
+                )}
               </div>
             </section>
 
@@ -1112,10 +1245,35 @@ export default function App() {
 
                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                   <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
-                    <h3 className="font-bold text-sm mb-2">5-8. Gates, Mutations, Blind 1-5 &amp; Critic-Fixer</h3>
-                    <div className="font-mono text-xs space-y-1">
-                      <div>Oracle: {String(detail.oracle_run?.run_status || 'Pending')}</div>
-                      <div>NOP: {String(detail.nop_run?.run_status || 'Pending')}</div>
+                    <h3 className="font-bold text-sm mb-2">5-8. Hard QUALIFY Gates, Fixtures, Mutations &amp; Blind 1-5</h3>
+                    <div className="font-mono text-xs space-y-1 max-h-64 overflow-y-auto">
+                      <div>
+                        Oracle (x2):{' '}
+                        {Array.isArray(detail.oracle_runs) && detail.oracle_runs.length > 0
+                          ? detail.oracle_runs.map((r, idx) => `#${idx + 1}=${String(r.reward)}`).join(' ')
+                          : String(detail.oracle_run?.run_status || 'Pending')}
+                      </div>
+                      <div>
+                        NOP (x2):{' '}
+                        {Array.isArray(detail.nop_runs) && detail.nop_runs.length > 0
+                          ? detail.nop_runs.map((r, idx) => `#${idx + 1}=${String(r.reward)}`).join(' ')
+                          : String(detail.nop_run?.run_status || 'Pending')}
+                      </div>
+                      {detail.fixture_results?.fixtures && (
+                        <div className="text-sky-300">
+                          Fixture Matrix:{' '}
+                          {detail.fixture_results.fixtures
+                            .map((f) => `${String(f.name)}:${f.rejected ? 'REJECTED' : 'LEAKED'}`)
+                            .join(' | ')}
+                        </div>
+                      )}
+                      {detail.auditor_results && Object.keys(detail.auditor_results).length > 0 && (
+                        <div className="text-purple-300">
+                          Auditors: align={String(detail.auditor_results.alignment_passed)} | essential=
+                          {String(detail.auditor_results.essential_difficulty_passed)} | ambiguity=
+                          {String(detail.auditor_results.ambiguity_failures ?? 0)}
+                        </div>
+                      )}
                       {detail.blind_scoreboard.map((b) => (
                         <div key={String(b.slot)}>
                           {String(b.slot)} | {String(b.model_name)} | {String(b.run_status)} | patch={String(b.patch_lines)}/100
@@ -1130,8 +1288,40 @@ export default function App() {
                   </section>
 
                   <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
-                    <h3 className="font-bold text-sm mb-2">9-12. 14-Factor Breakdown &amp; Frozen Hashes</h3>
-                    <div className="font-mono text-xs space-y-1 max-h-56 overflow-y-auto">
+                    <h3 className="font-bold text-sm mb-2">9-12. Step Timers (ms), qc_evidence.json &amp; Frozen Hashes</h3>
+                    <div className="font-mono text-xs space-y-1 max-h-64 overflow-y-auto">
+                      {detail.step_timings_ms && Object.keys(detail.step_timings_ms).length > 0 && (
+                        <div className="text-emerald-300 mb-1">
+                          Timings:{' '}
+                          {Object.entries(detail.step_timings_ms)
+                            .map(([k, v]) => `${k}=${v}ms`)
+                            .join(' · ')}
+                        </div>
+                      )}
+                      {detail.qc_evidence &&
+                        typeof detail.qc_evidence.qualify_decision === 'object' &&
+                        detail.qc_evidence.qualify_decision !== null && (
+                          <div className="p-2 rounded bg-[#04070c] border border-[#233047] mb-1">
+                            <div>
+                              QUALIFY Gate:{' '}
+                              <span
+                                className={
+                                  (detail.qc_evidence.qualify_decision as { qualified?: boolean }).qualified
+                                    ? 'text-emerald-400 font-bold'
+                                    : 'text-rose-400 font-bold'
+                                }
+                              >
+                                {(detail.qc_evidence.qualify_decision as { qualified?: boolean }).qualified
+                                  ? 'PASSED'
+                                  : 'FAILED'}
+                              </span>{' '}
+                              ({String(detail.qc_evidence.calibration_mode || '-')})
+                            </div>
+                            <div className="text-[#8b9bb4]">
+                              {String((detail.qc_evidence.qualify_decision as { reason?: string }).reason || '')}
+                            </div>
+                          </div>
+                        )}
                       {Object.entries(detail.ranking_breakdown || {}).map(([k, v]) => (
                         <div key={k}>
                           {k}: {String(v)}
@@ -1266,6 +1456,18 @@ export default function App() {
                 />
               </div>
               <div>
+                <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                  OPENAI_API_KEYS (Comma Pool · {statusData?.settings?.api_key_pool_size ?? 0} active)
+                </label>
+                <input
+                  type="password"
+                  value={apiKeysInput}
+                  onChange={(e) => setApiKeysInput(e.target.value)}
+                  placeholder={(statusData?.settings?.api_key_pool_masked || []).join(', ') || 'sk-1,sk-2,...'}
+                  className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
                 <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">DESIGN_MODEL</label>
                 <input
                   type="text"
@@ -1323,6 +1525,10 @@ export default function App() {
                   <input type="checkbox" checked={autoPush} onChange={(e) => setAutoPush(e.target.checked)} />
                   Auto Git Push Qualified Branches
                 </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer text-amber-200">
+                  <input type="checkbox" checked={mockLlm} onChange={(e) => setMockLlm(e.target.checked)} />
+                  Deterministic CI / Offline Mode (FACTORY_MOCK_LLM)
+                </label>
               </div>
             </div>
             <div className="mt-4 flex items-center gap-3">
@@ -1335,7 +1541,7 @@ export default function App() {
               </button>
               <span className="font-mono text-xs text-[#8b9bb4]">
                 {statusData?.settings?.has_openai_api_key
-                  ? `API Key active (${statusData.settings.openai_api_key_masked})`
+                  ? `API Key active (${statusData.settings.openai_api_key_masked} · pool=${statusData.settings.api_key_pool_size ?? 1})`
                   : 'OPENAI_API_KEY not configured yet'}
               </span>
             </div>
