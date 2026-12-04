@@ -62,7 +62,9 @@ def _sha256_file(path: Path) -> str:
 
 def _write_executable(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+    clean = content.replace("\r\n", "\n")
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(clean)
     if os.name != "nt":
         mode = path.stat().st_mode
         path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -276,6 +278,7 @@ class BatchFunnelEngine:
         self.perf_graders = max(1, int(batch.get("perf_graders") or 1))
         self.perf_sem = threading.Semaphore(self.perf_graders)
         self.cp_lock = threading.Lock()
+        self.eff_builders = memory_db.adaptive_builder_concurrency(max(1, int(batch.get("concurrent_builders") or 2)))
         self.custom_grade_cmd = str(batch.get("custom_grade_cmd") or memory_db.env_str("CUSTOM_GRADE_CMD", ""))
         self.stall_timeout_sec = max(60, memory_db.env_int("STALL_TIMEOUT_SEC", 300))
 
@@ -492,7 +495,10 @@ class BatchFunnelEngine:
             "difficulty_clusters": json.loads(str(task.get("difficulty_clusters_json") or "[]")),
         }
         learned = memory_db.get_relevant_patterns(
-            limit=6, domain=str(concept.get("domain") or "")
+            limit=5, domain=str(concept.get("domain") or ""), include_exemplars=True
+        )
+        learned_compact = memory_db.get_relevant_patterns(
+            limit=3, domain=str(concept.get("domain") or ""), include_exemplars=False
         )
 
         job_id = memory_db.create_worker_job(
@@ -543,7 +549,7 @@ class BatchFunnelEngine:
             # Step 5: Reference (solution/reference.py, solution/solve.sh)
             def _step_ref() -> None:
                 res = agents.run_reference_step(
-                    concept=concept, instruction_md=instruction_md, learned_context=learned
+                    concept=concept, instruction_md=instruction_md, learned_context=learned_compact
                 )
                 (sol_dir / "reference.py").write_text(res["reference_py"], encoding="utf-8")
                 solve_txt = _render_from_template("solution/solve.sh", {}, res["solve_sh"])
@@ -562,8 +568,14 @@ class BatchFunnelEngine:
             )
             reference_py = (sol_dir / "reference.py").read_text(encoding="utf-8")
 
-            # Step 6 (Defect) + Step 7 (Compact Cases Pass-1): run in parallel when both pending!
-            # Defect reads reference_py + instruction_md; Cases reads ONLY instruction_md.
+            # Step 6 (Defect) + Step 7 (Compact Cases Pass-1):
+            # Run in parallel only when spare non-colliding API keys exist (offset by eff_builders).
+            pool_size = memory_db.api_key_pool_size()
+            eff_b = max(1, int(getattr(self, "eff_builders", 2)))
+            use_par_branches = pool_size >= (eff_b * 2)
+            cases_key_idx = ((key_idx + eff_b) % pool_size) if use_par_branches else key_idx
+            cases_key_lbl = memory_db.key_label(cases_key_idx)
+
             def _run_defect_branch() -> None:
                 memory_db.set_llm_context(
                     batch_id=self.batch_id,
@@ -577,7 +589,7 @@ class BatchFunnelEngine:
                         concept=concept,
                         instruction_md=instruction_md,
                         reference_py=reference_py,
-                        learned_context=learned,
+                        learned_context=learned_compact,
                     )
                     (env_dir / "deployed_program.py").write_text(res["deployed_program_py"], encoding="utf-8")
                     (tests_dir / "original.py.txt").write_text(res["deployed_program_py"], encoding="utf-8")
@@ -603,8 +615,6 @@ class BatchFunnelEngine:
                 )
 
             def _run_cases_branch() -> None:
-                cases_key_idx = (key_idx + 1) % memory_db.api_key_pool_size()
-                cases_key_lbl = memory_db.key_label(cases_key_idx)
                 memory_db.set_llm_context(
                     batch_id=self.batch_id,
                     task_id=task_id,
@@ -616,7 +626,7 @@ class BatchFunnelEngine:
                     cases_py = agents.run_cases_compact_step(
                         instruction_md=instruction_md,
                         sample_names=["sample_basic.json"],
-                        learned_context=learned,
+                        learned_context=learned_compact,
                     )
                     (tests_dir / "cases.py").write_text(cases_py, encoding="utf-8")
 
@@ -632,7 +642,7 @@ class BatchFunnelEngine:
                     fn=_step_cases_p1,
                 )
 
-            with ThreadPoolExecutor(max_workers=2) as par_build:
+            with ThreadPoolExecutor(max_workers=2 if use_par_branches else 1) as par_build:
                 f_def = par_build.submit(_run_defect_branch)
                 f_cas = par_build.submit(_run_cases_branch)
                 f_def.result()
@@ -1233,6 +1243,7 @@ class BatchFunnelEngine:
         try:
             configured_builders = max(1, int(self.batch.get("concurrent_builders") or 2))
             eff_builders = memory_db.adaptive_builder_concurrency(configured_builders)
+            self.eff_builders = eff_builders
             memory_db.log_activity(
                 f"Build station engaged: effective_builders={eff_builders} (mode={memory_db.build_team_mode()})",
                 batch_id=self.batch_id,

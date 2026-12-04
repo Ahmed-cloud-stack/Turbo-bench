@@ -546,9 +546,11 @@ function liveBatchElapsedSec(batch: Record<string, unknown> | null | undefined, 
   const stored = Number(batch.elapsed_sec || 0);
   const status = String(batch.status || "").toUpperCase();
   if (!workerActive || status !== "RUNNING") return stored;
-  const updatedMs = Date.parse(String(batch.updated_at || ""));
-  if (!Number.isFinite(updatedMs)) return stored;
-  return Math.max(0, Math.round((stored + Math.max(0, (Date.now() - updatedMs) / 1000)) * 10) / 10);
+  // When stored==0, anchor to started_at so token usage updates to updated_at don't reset Runtime to 0s.
+  const anchorRaw = stored > 0 ? batch.updated_at : (batch.started_at || batch.updated_at);
+  const anchorMs = Date.parse(String(anchorRaw || ""));
+  if (!Number.isFinite(anchorMs)) return stored;
+  return Math.max(0, Math.round((stored + Math.max(0, (Date.now() - anchorMs) / 1000)) * 10) / 10);
 }
 
 class NodeAutopilotController {
@@ -665,9 +667,11 @@ class NodeAutopilotController {
     this.status_label = "STOPPED";
     this.current_action = "Paused by operator — batch state preserved in SQLite WAL.";
     if (batchId) {
-      getDb()
-        .prepare(`UPDATE batches SET status = 'PAUSED', stop_reason = ?, updated_at = ? WHERE batch_id = ?`)
-        .run("Paused by operator", utcNow(), batchId);
+      const db = getDb();
+      const row = db.prepare(`SELECT * FROM batches WHERE batch_id = ?`).get(batchId);
+      const elapsed = liveBatchElapsedSec(row as Record<string, unknown> | undefined, true);
+      db.prepare(`UPDATE batches SET status = 'PAUSED', stop_reason = ?, elapsed_sec = ?, updated_at = ? WHERE batch_id = ?`)
+        .run("Paused by operator", elapsed, utcNow(), batchId);
     }
     this.killPythonFunnel("killed by operator stop");
     this.sweepStaleWorkerJobs(batchId, "operator stop");

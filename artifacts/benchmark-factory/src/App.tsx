@@ -1134,6 +1134,21 @@ export default function App() {
                 />
               </div>
 
+              {(builders >= 4 || maxRevisions > 6) && (
+                <div className="mt-3 px-3 py-2 rounded border border-amber-500/40 bg-amber-500/10 text-amber-200 text-xs flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    High concurrency ({builders} builders, {maxRevisions} revisions) can trigger API timeouts/empty thinking outputs — use <strong>Apply 10–15m Fast-Hard Preset</strong> (2 builders) for fastest completion.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleApplyFastHardPreset}
+                    className="px-2.5 py-1 rounded bg-amber-500 text-black font-bold text-[11px] cursor-pointer"
+                  >
+                    Switch to 2 Builders
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-2 mt-4">
                 <button
                   type="button"

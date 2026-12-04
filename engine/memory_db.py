@@ -189,7 +189,10 @@ def healthy_key_count() -> int:
 
 def adaptive_builder_concurrency(configured: int) -> int:
     healthy = max(1, healthy_key_count())
-    rpm_cap = max(1, env_int("BUILDER_RPM_CAP", max(2, configured)))
+    pool = len(list_api_keys())
+    # Reserve headroom on small pools (e.g. 5 keys -> 2 builders * 2 parallel branches = 4 calls + 1 spare)
+    smart_cap = max(2, pool // 2) if pool >= 2 else 1
+    rpm_cap = max(1, env_int("BUILDER_RPM_CAP", smart_cap))
     return max(1, min(configured, healthy, rpm_cap))
 
 
@@ -1128,7 +1131,7 @@ def promote_or_update_pattern(
             conn.close()
 
 
-def get_relevant_patterns(limit: int = 6, domain: str = "") -> str:
+def get_relevant_patterns(limit: int = 6, domain: str = "", include_exemplars: bool = True) -> str:
     with _DB_LOCK:
         conn = _get_connection()
         try:
@@ -1150,11 +1153,12 @@ def get_relevant_patterns(limit: int = 6, domain: str = "") -> str:
             lines.append(
                 f"- [{r['category']}] (w={r['weight_score']}): {r['rule_prompt']}"
             )
-    ex_ctx = get_exemplar_prompt_context(domain=domain, limit=2)
-    if ex_ctx:
-        if lines:
-            lines.append("")
-        lines.append(ex_ctx)
+    if include_exemplars:
+        ex_ctx = get_exemplar_prompt_context(domain=domain, limit=2)
+        if ex_ctx:
+            if lines:
+                lines.append("")
+            lines.append(ex_ctx)
     return "\n".join(lines)
 
 
@@ -1335,26 +1339,37 @@ def get_verified_hard_tasks(batch_id: Optional[str] = None) -> List[Dict[str, An
 def extract_fenced_code(text: str, lang_hint: str = "python") -> Tuple[str, bool]:
     """
     Extract fenced code block cleanly. Returns (code, was_truncated).
-    Never requires full source files inside JSON string literals.
+    Strips <think>...</think> blocks from reasoning models and never requires JSON-escaped source.
     """
     raw = (text or "").strip()
-    pattern = re.compile(rf"```(?:{re.escape(lang_hint)}|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
-    matches = pattern.findall(raw)
+    # Strip closed <think>...</think> blocks emitted by reasoning models
+    raw_clean = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
+    if "<think>" in raw_clean.lower():
+        # Unclosed <think> means generation truncated mid-thought before code
+        raw_clean = re.sub(r"<think>.*$", "", raw_clean, flags=re.DOTALL | re.IGNORECASE).strip()
+        if not raw_clean:
+            return "", True
+
+    pattern = re.compile(rf"```(?:{re.escape(lang_hint)}3?|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+    matches = pattern.findall(raw_clean)
     if matches:
         return max(matches, key=len).strip() + "\n", False
 
     # Check if there is an unclosed opening fence (truncation)
-    open_m = re.search(rf"```(?:{re.escape(lang_hint)}|py)?\s*\n(.*)$", raw, re.DOTALL | re.IGNORECASE)
+    open_m = re.search(rf"```(?:{re.escape(lang_hint)}3?|py)?\s*\n(.*)$", raw_clean, re.DOTALL | re.IGNORECASE)
     if open_m:
         return open_m.group(1).strip(), True
 
     # Fallback: any fence
-    any_m = re.findall(r"```[a-zA-Z0-9_-]*\s*\n(.*?)```", raw, re.DOTALL)
+    any_m = re.findall(r"```[a-zA-Z0-9_-]*\s*\n(.*?)```", raw_clean, re.DOTALL)
     if any_m:
         return max(any_m, key=len).strip() + "\n", False
 
+    if not raw_clean:
+        return "", False
+
     # Plain code without fences if it looks like Python/Markdown
-    return raw + "\n", False
+    return raw_clean + "\n", False
 
 
 def extract_json_fence(text: str) -> Dict[str, Any]:
@@ -2067,6 +2082,8 @@ def call_llm_raw(
     timeout_sec = max(30.0, env_float("LLM_TIMEOUT_SEC", 120.0))
     attempts = max_attempts or max(2, env_int("LLM_MAX_ATTEMPTS", 4))
     key_idx = ctx_key_idx % len(keys)
+    req_max_tokens = max(512, int(max_tokens))
+    req_user_prompt = user_prompt
     last_err: Optional[Exception] = None
 
     for attempt in range(1, attempts + 1):
@@ -2075,10 +2092,10 @@ def call_llm_raw(
             {
                 "model": model_name,
                 "temperature": temperature,
-                "max_tokens": max_tokens,
+                "max_tokens": req_max_tokens,
                 "messages": [
                     {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
+                    {"role": "user", "content": req_user_prompt},
                 ],
             }
         ).encode("utf-8")
@@ -2100,9 +2117,34 @@ def call_llm_raw(
             ct = int(usage.get("completion_tokens") or 0)
             add_batch_usage(batch_id, task_id, pt, ct, _estimate_cost_usd(model_name, pt, ct))
             choice = (data.get("choices") or [{}])[0]
-            content = str(((choice.get("message") or {}).get("content")) or "")
+            msg = choice.get("message") or {}
+            content = str(msg.get("content") or "")
+            reasoning_content = str(msg.get("reasoning_content") or "")
             finish_reason = str(choice.get("finish_reason") or "stop")
             mark_key_healthy(key_idx)
+
+            # Reasoning models can spend max_tokens inside reasoning_content and emit empty content.
+            if not content.strip():
+                if reasoning_content and "```" in reasoning_content:
+                    fenced_from_reason, was_trunc = extract_fenced_code(reasoning_content, "python")
+                    if fenced_from_reason.strip() and not was_trunc:
+                        return f"```python\n{fenced_from_reason.strip()}\n```", finish_reason
+                if attempt < attempts:
+                    log_activity(
+                        f"[{worker_slot} | {key_label(key_idx)}] {role_tag or 'llm'} returned empty content "
+                        f"(finish={finish_reason}, reasoning={len(reasoning_content)} chars) — escalating max_tokens",
+                        batch_id=batch_id,
+                        task_id=task_id,
+                        level="WARN",
+                    )
+                    req_max_tokens = max(12288, req_max_tokens * 2)
+                    req_user_prompt = (
+                        "CONCISE MODE: Keep internal reasoning brief (<120 words). "
+                        "Emit the complete final output immediately.\n\n" + user_prompt
+                    )
+                    if len(keys) > 1:
+                        key_idx = (key_idx + 1) % len(keys)
+                    continue
             return content, finish_reason
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")[:300]
@@ -2123,13 +2165,17 @@ def call_llm_raw(
                 time.sleep(wait_s)
                 continue
             if exc.code >= 500 and attempt < attempts:
-                time.sleep(min(15.0, 2.0 * attempt))
+                if len(keys) > 1:
+                    key_idx = (key_idx + 1) % len(keys)
+                time.sleep(min(10.0, 2.0 * attempt))
                 continue
             raise last_err
         except Exception as exc:
             last_err = exc
             if attempt < attempts:
-                time.sleep(min(15.0, 2.0 * attempt))
+                if len(keys) > 1:
+                    key_idx = (key_idx + 1) % len(keys)
+                time.sleep(min(8.0, 1.5 * attempt))
                 continue
 
     raise RuntimeError(f"LLM call failed after {attempts} attempts: {last_err}")
@@ -2144,12 +2190,12 @@ def call_llm_fenced_python(
     required_markers: Optional[List[str]] = None,
     min_chars: int = 120,
     temperature: float = 0.12,
-    max_tokens: int = 4096,
+    max_tokens: int = 8192,
 ) -> str:
     """
     Request a Python module via ```python fenced block (never megabyte JSON).
-    Detects truncation (finish_reason=='length' or unclosed fence) and runs
-    one targeted repair call if truncated.
+    Detects truncation (finish_reason=='length', unclosed fence, empty output, or missing symbols)
+    and runs a targeted high-headroom repair call with minimal reasoning overhead.
     """
     content, finish_reason = call_llm_raw(
         model_name=model_name,
@@ -2160,25 +2206,34 @@ def call_llm_fenced_python(
         role_tag=role_tag,
     )
     code, unclosed = extract_fenced_code(content, "python")
-    if finish_reason == "length" or unclosed or len(code.strip()) < min_chars:
+    missing_markers = [m for m in (required_markers or []) if m not in code]
+    if finish_reason == "length" or unclosed or len(code.strip()) < min_chars or missing_markers:
         batch_id, task_id, worker_slot, k_idx = get_llm_context()
+        reason_note = (
+            f"missing required symbol(s): {', '.join(missing_markers)}"
+            if (missing_markers and not unclosed and len(code.strip()) >= min_chars)
+            else "response truncated/incomplete"
+        )
         log_activity(
-            f"[{worker_slot} | {key_label(k_idx)}] {role_tag} response truncated/incomplete — sending compact repair prompt",
+            f"[{worker_slot} | {key_label(k_idx)}] {role_tag} {reason_note} — sending compact repair prompt",
             batch_id=batch_id,
             task_id=task_id,
             level="WARN",
         )
+        req_note = (
+            f" MUST define {', '.join(missing_markers)}." if missing_markers else ""
+        )
         repair_prompt = (
             user_prompt
-            + "\n\nIMPORTANT: Your previous output was truncated. Emit a COMPACT, COMPLETE Python module "
-            "inside a single closed ```python ... ``` block with zero prose."
+            + "\n\nIMPORTANT REPAIR: Keep internal thinking brief (<120 words). "
+            f"Emit a COMPACT, COMPLETE Python module inside a single closed ```python ... ``` block with zero prose.{req_note}"
         )
         content2, _ = call_llm_raw(
             model_name=model_name,
             system_prompt=system_prompt,
             user_prompt=repair_prompt,
             temperature=0.08,
-            max_tokens=max_tokens,
+            max_tokens=max(12288, max_tokens),
             role_tag=role_tag,
         )
         code2, unclosed2 = extract_fenced_code(content2, "python")

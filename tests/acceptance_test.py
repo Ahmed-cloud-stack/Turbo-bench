@@ -205,7 +205,15 @@ def run_all_tests() -> None:
     assert (v1_dir / "tests" / "verify.py").read_text(encoding="utf-8") == skel_verify.read_text(encoding="utf-8"), (
         "Expected deterministic verify.py template to match pre-filled skeleton"
     )
-    print("PASS [2,3,4] Checkpointed parallel build, targeted Cases retry/repair, deterministic verify.py, Oracle=1(x2), NOP=0(x2), Auditors, Mutations & qc_evidence.json verified")
+    assert b"\r\n" not in (v1_dir / "solution" / "solve.sh").read_bytes(), "solve.sh must use LF line endings"
+    assert b"\r\n" not in (v1_dir / "tests" / "test.sh").read_bytes(), "test.sh must use LF line endings"
+    # Verify <think> stripping & 5-key stampede cap
+    code_think, trunc_think = memory_db.extract_fenced_code("<think>long reasoning</think>\n```python\nprint(1)\n```", "python")
+    assert code_think.strip() == "print(1)" and not trunc_think
+    code_open, trunc_open = memory_db.extract_fenced_code("<think>cut off mid thought", "python")
+    assert code_open == "" and trunc_open is True
+    assert memory_db.adaptive_builder_concurrency(5) <= 2, "Expected 5-builder request to be safely capped on small pool"
+    print("PASS [2,3,4] Checkpointed parallel build, targeted Cases retry/repair, deterministic verify.py, <think> handling, LF scripts, Oracle=1(x2), NOP=0(x2), Auditors, Mutations & qc_evidence.json verified")
 
     # Test 4 export zip verification
     bundle_zip = exports_dir / "qualified-batch-bundle.zip"

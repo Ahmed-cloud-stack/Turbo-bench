@@ -116,7 +116,7 @@ def run_spec_step(*, concept: Dict[str, Any], learned_context: str, hardening_fe
         "3) Define EVERY semantic rule, tie-breaker, canonical ordering, Fraction formatting (`p` or `p/q`), sparse normalization, and error condition.\n"
         "4) Specify 256 MiB RAM, iterative non-recursive execution, and patch budget <100 changed lines in `/app/deployed_program.py`.\n"
         "5) ZERO SPOILERS: do not name reference algorithms or hidden tests.\n"
-        "Return ONLY raw Markdown."
+        "Keep internal reasoning brief and return ONLY raw Markdown."
     )
     usr_prompt = (
         f"Concept:\n{json.dumps(concept, indent=2)}\n\n{learned_context}\n"
@@ -127,7 +127,7 @@ def run_spec_step(*, concept: Dict[str, Any], learned_context: str, hardening_fe
         system_prompt=sys_prompt,
         user_prompt=usr_prompt,
         temperature=0.15,
-        max_tokens=3200,
+        max_tokens=4096,
         role_tag="spec",
     )
     cleaned = md.strip()
@@ -147,10 +147,11 @@ def run_reference_step(*, concept: Dict[str, Any], instruction_md: str, learned_
         "RULES:\n"
         "- Python 3.11 stdlib only, 100% iterative (no recursion), <256 MiB RAM.\n"
         "- CLI `if __name__ == '__main__':` accepting `sys.argv[1]` and writing canonical JSON to stdout.\n"
-        "- Compact modular structure (~120-280 lines) so a surgical <100-line patch can repair a defective starter.\n"
-        "Output ONLY a single closed ```python ... ``` block. Do NOT wrap Python code inside JSON."
+        "- Compact modular structure (~100-240 lines) so a surgical <100-line patch can repair a defective starter.\n"
+        "Keep internal reasoning brief (<120 words). Output ONLY a single closed ```python ... ``` block. Do NOT wrap Python code inside JSON."
     )
-    usr_prompt = f"Concept:\n{json.dumps(concept, indent=2)}\n\n{learned_context}\n\n--- INSTRUCTION.MD ---\n{instruction_md}"
+    ctx_note = f"{learned_context[:600]}\n\n" if learned_context else ""
+    usr_prompt = f"Concept:\n{json.dumps(concept, indent=2)}\n\n{ctx_note}--- INSTRUCTION.MD ---\n{instruction_md[:6500]}"
     ref_py = memory_db.call_llm_fenced_python(
         model_name=model,
         system_prompt=sys_prompt,
@@ -159,6 +160,7 @@ def run_reference_step(*, concept: Dict[str, Any], instruction_md: str, learned_
         required_markers=["__main__", "sys.argv"],
         min_chars=200,
         temperature=0.1,
+        max_tokens=8192,
     )
     _assert_valid_python(ref_py, "reference.py")
     solve_sh = (
@@ -185,14 +187,15 @@ def run_defect_step(
         "1) Keep structural parity so repairing back to `reference.py` takes 20-85 changed lines (<100).\n"
         "2) Inject subtle interacting defects across semantics/tie-breaking, rollback state, exact Fraction serialization, and efficiency.\n"
         "3) Zero BUG/TODO/FIXME/HACK/DEFECT comments.\n"
-        "Output TWO fenced blocks:\n"
+        "Output TWO fenced blocks (keep internal reasoning brief <120 words):\n"
         "1) ```python ... ``` containing the complete `deployed_program.py`.\n"
         "2) ```json ... ``` containing ONLY small happy-path samples: {\"samples\": {\"sample_basic.json\": {...}}}.\n"
         "NEVER put Python source code inside JSON."
     )
+    ctx_note = f"{learned_context[:500]}\n\n" if learned_context else ""
     usr_prompt = (
-        f"Concept:\n{json.dumps(concept, indent=2)}\n\n{learned_context}\n\n"
-        f"--- INSTRUCTION.MD ---\n{instruction_md[:4500]}\n\n"
+        f"Concept:\n{json.dumps(concept, indent=2)}\n\n{ctx_note}"
+        f"--- INSTRUCTION.MD (summary) ---\n{instruction_md[:2600]}\n\n"
         f"--- REFERENCE.PY ---\n{reference_py}"
     )
     raw, finish_reason = memory_db.call_llm_raw(
@@ -200,7 +203,7 @@ def run_defect_step(
         system_prompt=sys_prompt,
         user_prompt=usr_prompt,
         temperature=0.15,
-        max_tokens=4096,
+        max_tokens=8192,
         role_tag="defect",
     )
     code, unclosed = memory_db.extract_fenced_code(raw, "python")
@@ -212,15 +215,16 @@ def run_defect_step(
             role_tag="defect",
             min_chars=150,
             temperature=0.1,
+            max_tokens=8192,
         )
     starter_py = strip_leak_comments(code)
     _assert_valid_python(starter_py, "deployed_program.py")
 
     diff_lines = auditors.count_changed_lines(starter_py, reference_py)
-    if diff_lines >= 95 or diff_lines < 12:
+    if diff_lines >= 98 or diff_lines < 10:
         tighten_prompt = (
             f"Previous diff had {diff_lines} changed lines vs reference.py. "
-            "Emit ONLY ```python ... ``` for deployed_program.py with strictly 20 to 80 changed lines."
+            "Emit ONLY ```python ... ``` for deployed_program.py with strictly 15 to 85 changed lines."
         )
         cand = memory_db.call_llm_fenced_python(
             model_name=model,
@@ -229,6 +233,7 @@ def run_defect_step(
             role_tag="defect",
             min_chars=150,
             temperature=0.08,
+            max_tokens=8192,
         )
         cand_clean = strip_leak_comments(cand)
         _assert_valid_python(cand_clean, "deployed_program.py")
@@ -269,11 +274,12 @@ def run_cases_compact_step(*, instruction_md: str, sample_names: List[str], lear
         "3) `generate_semantic_fixtures() -> list[dict]` (include `expect_error: True` cases)\n"
         "4) `generate_random_cases() -> list[dict]` (>=5 deterministic seeded cases)\n"
         "5) `generate_branching_cases() -> list[dict]` (nested rollback / branching)\n"
-        "Keep under 180 lines. Return ONLY a single closed ```python ... ``` block."
+        "Keep under 160 lines. Keep internal reasoning brief (<120 words). "
+        "Return ONLY a single closed ```python ... ``` block."
     )
     usr_prompt = (
-        f"Public samples: {', '.join(sample_names) or 'none'}\n{learned_context}\n\n"
-        f"--- INSTRUCTION.MD ---\n{instruction_md}"
+        f"Public samples: {', '.join(sample_names) or 'none'}\n\n"
+        f"--- INSTRUCTION.MD ---\n{instruction_md[:6000]}"
     )
     cases_py = memory_db.call_llm_fenced_python(
         model_name=model,
@@ -283,6 +289,7 @@ def run_cases_compact_step(*, instruction_md: str, sample_names: List[str], lear
         required_markers=["solve_reference_oracle", "generate_small_oracle_cases"],
         min_chars=250,
         temperature=0.1,
+        max_tokens=8192,
     )
     _assert_valid_python(cases_py, "cases.py (compact)")
     return cases_py
@@ -296,7 +303,7 @@ def run_cases_stress_step(*, instruction_md: str, compact_cases_py: str) -> str:
         "Write ONLY two compact Python functions to append to `tests/cases.py`:\n"
         "1) `generate_analytical_large_cases() -> list[dict]` (each dict has `name`, `input`, `expected_output` via `solve_reference_oracle(...)`, `max_seconds`)\n"
         "2) `generate_performance_stress_cases() -> list[dict]` (N>=3000 ops, `max_seconds`, `expected_output` via `solve_reference_oracle(...)`)\n"
-        "Return ONLY a closed ```python ... ``` block."
+        "Keep internal reasoning brief (<120 words). Return ONLY a closed ```python ... ``` block."
     )
     usr_prompt = (
         f"--- INSTRUCTION.MD ---\n{instruction_md[:3500]}\n\n"
@@ -310,6 +317,7 @@ def run_cases_stress_step(*, instruction_md: str, compact_cases_py: str) -> str:
         required_markers=["generate_analytical_large_cases", "generate_performance_stress_cases"],
         min_chars=120,
         temperature=0.1,
+        max_tokens=8192,
     )
     combined = compact_cases_py.rstrip() + "\n\n" + ext_py.strip() + "\n"
     _assert_valid_python(combined, "cases.py (with stress)")
@@ -417,4 +425,5 @@ def run_blind_solver_trial(
         role_tag="blind",
         min_chars=80,
         temperature=0.2,
+        max_tokens=8192,
     )

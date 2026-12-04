@@ -156,15 +156,28 @@ def execute_grade(
 
     def _run_unlocked() -> Dict[str, Any]:
         started = time.monotonic()
-        if mode_name == "custom_grade_cmd":
-            proc = _run_custom_command(
-                cmd_template=cmd,
-                task_dir=task_dir,
-                agent_mode=agent_mode,
-                model_name=model_name,
-                candidate_path=candidate_path,
-                timeout_sec=timeout_sec,
-            )
+        if mode_name == "custom_grade_cmd" or (agent_mode == "candidate" and candidate_path is not None):
+            if mode_name == "custom_grade_cmd":
+                proc = _run_custom_command(
+                    cmd_template=cmd,
+                    task_dir=task_dir,
+                    agent_mode=agent_mode,
+                    model_name=model_name,
+                    candidate_path=candidate_path,
+                    timeout_sec=timeout_sec,
+                )
+                grader_label = "custom_grade_cmd"
+            else:
+                local_script = memory_db.ROOT_DIR / "engine" / "local_grader.py"
+                proc = subprocess.run(
+                    [sys.executable, "-B", str(local_script), str(task_dir), "candidate", str(candidate_path)],
+                    cwd=str(memory_db.ROOT_DIR),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_sec,
+                    check=False,
+                )
+                grader_label = "local_candidate_sandbox"
             duration = round(time.monotonic() - started, 3)
             logs = (proc.stdout or "") + "\n" + (proc.stderr or "")
             passed, failed, family, patch_lines = parse_verifier_metrics(logs)
@@ -172,7 +185,7 @@ def execute_grade(
             if reward == 0 and family == "none":
                 family = "semantic"
             return {
-                "grader": "custom_grade_cmd",
+                "grader": grader_label,
                 "agent_mode": agent_mode,
                 "reward": reward,
                 "checks_passed": passed,
