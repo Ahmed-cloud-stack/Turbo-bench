@@ -1,0 +1,463 @@
+openapi: 3.1.0
+info:
+  # Do not change the title, if the title changes, the import paths will be broken
+  title: Api
+  version: 0.1.0
+  description: API for the operator-controlled benchmark factory
+servers:
+  - url: /api
+    description: Base API path
+tags:
+  - name: health
+    description: Health operations
+  - name: factory
+    description: Read-only repository mining and operator-reviewed benchmark records
+paths:
+  /healthz:
+    get:
+      operationId: healthCheck
+      tags: [health]
+      summary: Health check
+      description: Returns server health status
+      responses:
+        "200":
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthStatus"
+  /factory/overview:
+    get:
+      operationId: getFactoryOverview
+      tags: [factory]
+      summary: Get benchmark factory overview
+      responses:
+        "200":
+          description: Current factory totals and recent activity
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FactoryOverview"
+  /factory/settings:
+    get:
+      operationId: getFactorySettings
+      tags: [factory]
+      summary: Get safe factory settings
+      responses:
+        "200":
+          description: Current operator settings and repository-root status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FactorySettings"
+    put:
+      operationId: updateFactorySettings
+      tags: [factory]
+      summary: Update safe factory settings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FactorySettingsInput"
+      responses:
+        "200":
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FactorySettings"
+  /factory/repositories:
+    get:
+      operationId: listFactoryRepositories
+      tags: [factory]
+      summary: List repositories under the approved root
+      responses:
+        "200":
+          description: Repositories discoverable under the server-configured root
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/FactoryRepository"
+  /factory/scan:
+    post:
+      operationId: scanFactoryRepositories
+      tags: [factory]
+      summary: Scan approved repositories for substantive commits
+      responses:
+        "200":
+          description: Summary of the read-only scan
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FactoryScanResult"
+        "400":
+          description: Repository root is not configured or accessible
+  /factory/tasks:
+    get:
+      operationId: listFactoryTasks
+      tags: [factory]
+      summary: List mined benchmark candidates
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [needs_review, accepted, rejected]
+      responses:
+        "200":
+          description: Candidate records
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/FactoryTask"
+  /factory/tasks/{taskId}/review:
+    patch:
+      operationId: reviewFactoryTask
+      tags: [factory]
+      summary: Accept or reject a mined candidate
+      parameters:
+        - name: taskId
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FactoryTaskReviewInput"
+      responses:
+        "200":
+          description: Updated candidate
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FactoryTask"
+        "404":
+          description: Candidate not found
+  /factory/diagnostics:
+    get:
+      operationId: listFactoryDiagnostics
+      tags: [factory]
+      summary: List operator-recorded diagnostics
+      responses:
+        "200":
+          description: Recent review findings
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/FactoryDiagnostic"
+    post:
+      operationId: createFactoryDiagnostic
+      tags: [factory]
+      summary: Record a manual review finding
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FactoryDiagnosticInput"
+      responses:
+        "201":
+          description: Recorded finding
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FactoryDiagnostic"
+  /factory/patterns:
+    get:
+      operationId: listFactoryPatterns
+      tags: [factory]
+      summary: List operator-maintained guidance patterns
+      responses:
+        "200":
+          description: Reusable review guidance
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/FactoryPattern"
+    post:
+      operationId: createFactoryPattern
+      tags: [factory]
+      summary: Add an operator-maintained guidance pattern
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FactoryPatternInput"
+      responses:
+        "201":
+          description: Recorded guidance pattern
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FactoryPattern"
+  /factory/export:
+    post:
+      operationId: exportFactoryCandidates
+      tags: [factory]
+      summary: Export accepted candidate records as a tarball
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FactoryExportInput"
+      responses:
+        "200":
+          description: Archive of metadata and operator review notes, not executable tasks
+          content:
+            application/gzip:
+              schema:
+                type: string
+                format: binary
+        "400":
+          description: Export includes a candidate that has not been accepted
+components:
+  schemas:
+    HealthStatus:
+      type: object
+      properties:
+        status:
+          type: string
+      required:
+        - status
+    FactorySettings:
+      type: object
+      properties:
+        targetBatchSize:
+          type: integer
+        approvedRootConfigured:
+          type: boolean
+        repositoryCount:
+          type: integer
+        lastScanAt:
+          type: ["string", "null"]
+          format: date-time
+      required: [targetBatchSize, approvedRootConfigured, repositoryCount, lastScanAt]
+    FactorySettingsInput:
+      type: object
+      properties:
+        targetBatchSize:
+          type: integer
+          minimum: 1
+          maximum: 100
+      required: [targetBatchSize]
+    FactoryOverview:
+      type: object
+      properties:
+        repositoryCount:
+          type: integer
+        taskCount:
+          type: integer
+        needsReviewCount:
+          type: integer
+        acceptedCount:
+          type: integer
+        rejectedCount:
+          type: integer
+        diagnosticCount:
+          type: integer
+        patternCount:
+          type: integer
+        lastScanAt:
+          type: ["string", "null"]
+          format: date-time
+        recentTasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/FactoryTask"
+      required:
+        - repositoryCount
+        - taskCount
+        - needsReviewCount
+        - acceptedCount
+        - rejectedCount
+        - diagnosticCount
+        - patternCount
+        - lastScanAt
+        - recentTasks
+    FactoryRepository:
+      type: object
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        relativePath:
+          type: string
+        branch:
+          type: ["string", "null"]
+        lastScannedAt:
+          type: ["string", "null"]
+          format: date-time
+      required: [id, name, relativePath, branch, lastScannedAt]
+    FactoryTask:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        repositoryId:
+          type: string
+          format: uuid
+        repositoryName:
+          type: string
+        title:
+          type: string
+        baseCommit:
+          type: string
+        fixCommit:
+          type: string
+        changedLines:
+          type: integer
+        codeFileCount:
+          type: integer
+        testFilesChanged:
+          type: boolean
+        status:
+          type: string
+          enum: [needs_review, accepted, rejected]
+        createdAt:
+          type: string
+          format: date-time
+        reviewedAt:
+          type: ["string", "null"]
+          format: date-time
+        reviewNote:
+          type: ["string", "null"]
+      required:
+        - id
+        - repositoryId
+        - repositoryName
+        - title
+        - baseCommit
+        - fixCommit
+        - changedLines
+        - codeFileCount
+        - testFilesChanged
+        - status
+        - createdAt
+        - reviewedAt
+        - reviewNote
+    FactoryTaskReviewInput:
+      type: object
+      properties:
+        status:
+          type: string
+          enum: [accepted, rejected]
+        reviewNote:
+          type: string
+          maxLength: 4000
+      required: [status]
+    FactoryScanResult:
+      type: object
+      properties:
+        scannedRepositories:
+          type: integer
+        commitsInspected:
+          type: integer
+        candidatesAdded:
+          type: integer
+        candidatesAlreadyKnown:
+          type: integer
+        completedAt:
+          type: string
+          format: date-time
+      required:
+        - scannedRepositories
+        - commitsInspected
+        - candidatesAdded
+        - candidatesAlreadyKnown
+        - completedAt
+    FactoryDiagnostic:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        taskId:
+          type: string
+          format: uuid
+        category:
+          type: string
+          enum: [fairness, anti_cheat, benchmark_quality, scope]
+        summary:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+      required: [id, taskId, category, summary, createdAt]
+    FactoryDiagnosticInput:
+      type: object
+      properties:
+        taskId:
+          type: string
+          format: uuid
+        category:
+          type: string
+          enum: [fairness, anti_cheat, benchmark_quality, scope]
+        summary:
+          type: string
+          minLength: 1
+          maxLength: 4000
+      required: [taskId, category, summary]
+    FactoryPattern:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        category:
+          type: string
+          enum: [fairness, anti_cheat, benchmark_quality, scope]
+        description:
+          type: string
+        preventionRule:
+          type: string
+        timesApplied:
+          type: integer
+        createdAt:
+          type: string
+          format: date-time
+      required: [id, category, description, preventionRule, timesApplied, createdAt]
+    FactoryPatternInput:
+      type: object
+      properties:
+        category:
+          type: string
+          enum: [fairness, anti_cheat, benchmark_quality, scope]
+        description:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        preventionRule:
+          type: string
+          minLength: 1
+          maxLength: 4000
+      required: [category, description, preventionRule]
+    FactoryExportInput:
+      type: object
+      properties:
+        taskIds:
+          type: array
+          minItems: 1
+          maxItems: 50
+          items:
+            type: string
+            format: uuid
+      required: [taskIds]
+

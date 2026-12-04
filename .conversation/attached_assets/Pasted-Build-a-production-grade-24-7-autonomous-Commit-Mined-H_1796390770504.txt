@@ -1,0 +1,53 @@
+Build a production-grade, 24/7 autonomous Commit-Mined Harbor Benchmark Factory in Python with a FastAPI + Tailwind CSS live web dashboard (http://localhost:8000) and a self-improving SQLite learning database (factory.db). Keep user operation simple (one-command start + browser UI) while making the backend rigorous, deterministic, and resistant to reward hacking.
+
+1. Web Control Center (app.py + templates/index.html)
+
+• Simple Settings Panel: Form to save .env variables: OPENAI_BASE_URL, OPENAI_API_KEY, GENERATOR_MODEL, JUDGE_MODEL, FRONTIER_EVAL_MODELS (comma-separated), LOCAL_REPOS_DIR, TARGET_BATCH_SIZE, and FRONTIER_ROLLOUTS_PER_MODEL (default 2).
+• One-Click Controls: Start 24/7 Factory, Pause, and Export Verified Hard Batch (.tar.gz) buttons.
+• Live Pipeline Board: Real-time table showing every mined commit/task, current version (v1..vN), stage (MINING -> SYNTHESIZING -> QC_GATES -> FRONTIER_CALIBRATION -> HARDENING -> FINAL_AUDIT -> VERIFIED_HARD or REJECTED), frontier pass score (e.g., 0/6), and stored root-cause summary.
+• Learned Memory Tab: Displays stored failure diagnostics, caught reward hacks, and active learned_patterns automatically injected into future generations.
+
+2. Self-Improving Learning Database (memory_db.py + factory.db)
+
+• Tables:
+	• tasks: task_id, repo_name, base_commit, fix_commit, version, stage, tier (HARD < 0.1, STANDARD 0.1–0.8, EASY > 0.8), frontier_pass_rate, quality_score, status.
+	• runs: run_id, task_id, version, agent_type (nop, oracle, mutation, frontier_blind, final_holdout), model_name, reward (0 or 1), duration_sec, raw_harbor_logs, trajectory_json.
+	• diagnostics: diag_id, task_id, version, outcome_type (FRONTIER_SOLVED_TOO_EASY, REWARD_HACK_DETECTED, UNFAIR_SPEC_DETECTED, ORACLE_BROKEN, NOP_LEAK, MUTATION_ESCAPED), root_cause_summary, agent_shortcut_used, hardening_strategy_applied, was_effective (boolean updated after next version runs).
+	• learned_patterns: pattern_id, category (anti_cheat, difficulty_booster, fairness_rule, docker_fix), pattern_description, prevention_rule, times_triggered.
+• Continuous Learning Loop: After every Harbor execution, a Log Analyzer LLM parses raw_harbor_logs and trajectory_json to diagnose exactly why and how the agent passed or failed, writes to diagnostics, and promotes recurring shortcuts into learned_patterns. Both the Synthesizer and Hardener automatically query diagnostics and learned_patterns before generating code.
+
+3. Stage 1 — Substantive Commit Miner (miner.py)
+
+• Scans authorized Git repos in LOCAL_REPOS_DIR for substantive historical commits: multi-file changes (>= 3 code files, 40–800 changed lines), ignoring formatting/lockfile/docs-only commits, prioritizing bug fixes, concurrency/state bugs, schema migrations, and cross-module refactors accompanied by test changes.
+• Extracts base_commit, fix_commit, split code_diff vs. test_diff, and commit context.
+
+4. Stage 2 — Harbor Package & Deterministic Verifier Synthesizer (synthesizer.py)
+
+• Generates a complete Harbor directory (task.toml with strict timeouts and disabled internet during agent run, instruction.md, environment/Dockerfile, solution/solve.sh, tests/test.sh).
+• Zero-Leakage Git Scrubbing: Dockerfile checks out base_commit and completely removes .git history, reflogs, remotes, and future commit metadata so agents cannot inspect git log for answers.
+• Behavioral Black-Box Grading: tests/test.sh runs deterministic behavioral tests (functional outputs, edge cases, concurrency/stress invariants) without checking internal variable names or leaking solution hints.
+
+5. Stage 3 — Automated Quality Gates, Fairness Audit & Anti-Cheat (quality_gates.py)
+
+• NOP Gate: harbor run --agent nop MUST score 0.
+• Oracle Gate: harbor run --agent oracle MUST score 1.
+• Mutation Testing Gate: Injects 2–3 deliberate bugs/reversions into the solution and verifies tests/test.sh catches all of them (reward == 0).
+• Fairness & Anti-Cheat LLM Judge: Audits instruction.md vs. tests/test.sh to guarantee: (a) Fairness: every tested requirement is clearly specified in instruction.md (no hidden gotchas), and (b) Anti-Cheat: no weak exit-code-only checks, source-code grepping, or network leaks.
+
+6. Stage 4 — Frontier Model Calibration & Fair Hardening (calibrator.py)
+
+• Runs FRONTIER_ROLLOUTS_PER_MODEL blind attempts across every model in FRONTIER_EVAL_MODELS via harbor run using OPENAI_BASE_URL.
+• Target: 0/N passes (frontier_pass_rate == 0.0).
+• If any frontier rollout passes (pass_rate > 0):
+	1. Log Analyzer extracts the winning trajectory's exact shortcut or missing edge case into diagnostics.
+	2. Hardener upgrades the task (v1 -> v2) by adding deeper interacting engineering constraints (e.g., race conditions, memory/latency limits, multi-step rollback invariants) and updates instruction.md, solve.sh, and tests/test.sh together so the task remains 100% fair and solvable by Oracle.
+	3. Re-runs Stage 3 & Stage 4 (up to MAX_HARDEN_ITERATIONS = 4, rejecting the candidate if it remains easy or becomes unfair).
+
+7. Stage 5 — Final Independent Validation & Reproducible Packaging (packager.py)
+
+• Runs a fresh, independent holdout frontier rollout (0/N pass required) and final Oracle check.
+• Packages each VERIFIED_HARD task with qc_evidence.json (NOP/Oracle logs, mutation proof, fairness audit, frontier trajectories, and 0/N pass certificate) into a clean .tar.gz archive once TARGET_BATCH_SIZE is reached.
+
+8. One-Command Ubuntu Launcher (start.sh)
+
+• Sets up Python venv, installs dependencies, runs automatic Docker container/image pruning between batches so disk never fills overnight, and starts the resilient 24/7 worker + http://localhost:8000 dashboard.

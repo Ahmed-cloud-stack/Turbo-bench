@@ -1,0 +1,28 @@
+kind = "web"
+previewPath = "/"
+title = "Benchmark Factory"
+description = "An operator-controlled lab dashboard for mining approved local Git history into reproducible coding benchmark candidates, reviewing quality evidence, and starting isolated evaluation batches by hand."
+version = "1.0.0"
+id = "artifacts/benchmark-factory"
+router = "path"
+
+[[services]]
+name = "web"
+paths = [ "/" ]
+localPort = 26025
+
+[services.development]
+run = "pnpm --filter @workspace/benchmark-factory run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/benchmark-factory", "run", "build" ]
+serve = "static"
+publicDir = "artifacts/benchmark-factory/dist/public"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "26025"
+BASE_PATH = "/"
