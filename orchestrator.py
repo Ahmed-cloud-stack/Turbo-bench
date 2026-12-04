@@ -23,6 +23,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import agents
 import memory_db
 
+memory_db.init_db()
+
 ROOT_DIR = Path(__file__).resolve().parent
 SCRATCH_ROOT = Path(os.environ.get("FACTORY_SCRATCH_DIR", ROOT_DIR / "scratch")).resolve()
 TASKS_ROOT = Path(os.environ.get("FACTORY_TASKS_DIR", ROOT_DIR / "tasks")).resolve()
@@ -163,13 +165,23 @@ def _execute_harbor_task(
     model_name: str = "",
     custom_grade_cmd: str = "",
     perf_sem: Optional[threading.Semaphore] = None,
-    timeout_sec: int = 420,
+    timeout_sec: int = 0,
 ) -> Dict[str, Any]:
     """
     Serialized performance grader gate:
     Executes either configured CUSTOM_GRADE_CMD or `harbor run --path ... --agent ...`
     when Harbor + Docker are available on the Ubuntu host.
     """
+    if not timeout_sec or timeout_sec <= 0:
+        raw = os.environ.get("HARBOR_TIMEOUT_SEC", "").strip()
+        profile = os.environ.get("BUILD_SPEED_PROFILE", "balanced").strip().lower()
+        if raw:
+            try:
+                timeout_sec = max(60, int(raw))
+            except ValueError:
+                timeout_sec = 240 if profile in {"throughput", "fast", "aggressive", "wide"} else 420
+        else:
+            timeout_sec = 240 if profile in {"throughput", "fast", "aggressive", "wide"} else 420
     started = time.monotonic()
 
     def _run_unlocked() -> Dict[str, Any]:
@@ -594,10 +606,12 @@ class BatchFunnelEngine:
             status="RUNNING",
             detail="Generating and ranking candidate concepts...",
         )
-        memory_db.set_llm_context(batch_id=self.batch_id, task_id=task_id)
+        memory_db.set_llm_context(
+            batch_id=self.batch_id, task_id=task_id, worker_slot=f"design-{slot_idx}"
+        )
         try:
             self.progress_cb(task_id, 1, f"[Design-{slot_idx}] Proposing & ranking candidate concepts...", "DESIGNING — Step 1/20")
-            learned_ctx = memory_db.get_memory_context_for_agents()
+            learned_ctx = memory_db.get_memory_context_for_agents(exclude_batch_id=self.batch_id)
             existing_names = memory_db.list_existing_task_names()
             concept = agents.run_design_phase(
                 domain=str(self.batch.get("domain", "Mixed")),
@@ -684,7 +698,9 @@ class BatchFunnelEngine:
             "difficulty_clusters": json.loads(task.get("difficulty_clusters_json") or "[]"),
         }
 
-        memory_db.set_llm_context(batch_id=self.batch_id, task_id=task_id)
+        memory_db.set_llm_context(
+            batch_id=self.batch_id, task_id=task_id, worker_slot=worker_slot
+        )
         job_id = memory_db.upsert_worker_job(
             batch_id=self.batch_id,
             task_id=task_id,
@@ -714,241 +730,481 @@ class BatchFunnelEngine:
                     )
                     return False
 
-                memory_db.update_task_fields(task_id, version=version, stage="BUILDING", current_step=4)
-                if scratch_dir.exists():
-                    shutil.rmtree(scratch_dir, ignore_errors=True)
-                (package_dir / "environment" / "samples").mkdir(parents=True, exist_ok=True)
-                (package_dir / "solution").mkdir(parents=True, exist_ok=True)
-                (package_dir / "tests").mkdir(parents=True, exist_ok=True)
-                (scratch_dir / "oracle").mkdir(parents=True, exist_ok=True)
-                (scratch_dir / "nop").mkdir(parents=True, exist_ok=True)
+                try:
+                    memory_db.update_task_fields(task_id, version=version, stage="BUILDING", current_step=4)
+                    if scratch_dir.exists():
+                        shutil.rmtree(scratch_dir, ignore_errors=True)
+                    (package_dir / "environment" / "samples").mkdir(parents=True, exist_ok=True)
+                    (package_dir / "solution").mkdir(parents=True, exist_ok=True)
+                    (package_dir / "tests").mkdir(parents=True, exist_ok=True)
+                    (scratch_dir / "oracle").mkdir(parents=True, exist_ok=True)
+                    (scratch_dir / "nop").mkdir(parents=True, exist_ok=True)
 
-                # Step 4: Public specification
-                self._set_task_step(task_id, "BUILDING", 4, f"[{task_name} v{version}] Step 4/20: Writing public specification...")
-                task_ctx = memory_db.get_memory_context_for_agents(task_id=task_id)
-                instruction_md = agents.run_main_spec_agent(
-                    concept=concept, learned_context=task_ctx, hardening_feedback=hardening_feedback
-                )
-                (package_dir / "instruction.md").write_text(instruction_md, encoding="utf-8")
-                (package_dir / "task.toml").write_text(_render_task_toml(task_name, version), encoding="utf-8")
-
-                # Step 5: Optimized reference (isolated from hidden tests)
-                self._set_task_step(task_id, "BUILDING", 5, f"[{task_name} v{version}] Step 5/20: Building reference solution...")
-                ref_out = agents.run_main_reference_agent(
-                    concept=concept, instruction_md=instruction_md, learned_context=task_ctx
-                )
-                reference_py = ref_out["reference_py"]
-                (package_dir / "solution" / "reference.py").write_text(reference_py, encoding="utf-8")
-                _write_executable(package_dir / "solution" / "solve.sh", ref_out["solve_sh"])
-
-                # Step 6: Defective starter + samples
-                self._set_task_step(task_id, "BUILDING", 6, f"[{task_name} v{version}] Step 6/20: Deriving defective starter (<100 diff lines)...")
-                starter_out = agents.run_main_defective_starter_agent(
-                    concept=concept,
-                    instruction_md=instruction_md,
-                    reference_py=reference_py,
-                    learned_context=task_ctx,
-                )
-                deployed_py = starter_out["deployed_program_py"]
-                (package_dir / "environment" / "deployed_program.py").write_text(deployed_py, encoding="utf-8")
-                (package_dir / "tests" / "original.py.txt").write_text(deployed_py, encoding="utf-8")
-                (package_dir / "environment" / "Dockerfile").write_text(_render_dockerfile(), encoding="utf-8")
-
-                samples_dir = package_dir / "environment" / "samples"
-                sample_names: List[str] = []
-                for sname, scontent in starter_out["samples"].items():
-                    (samples_dir / sname).write_text(scontent, encoding="utf-8")
-                    sample_names.append(sname)
-
-                # Step 7 & 8: Independent verifier & analytical stress cases (ZERO access to reference.py)
-                self._set_task_step(task_id, "BUILDING", 7, f"[{task_name} v{version}] Steps 7-8/20: Independent verifier & analytical stress cases...")
-                cases_py = agents.run_independent_test_agent(
-                    instruction_md=instruction_md, sample_names=sample_names, learned_context=task_ctx
-                )
-                self._set_task_step(task_id, "BUILDING", 8, f"[{task_name} v{version}] Step 8/20: Finalizing stress & performance cases...")
-
-                # Step 9: Mutation suite
-                self._set_task_step(task_id, "VERIFYING", 9, f"[{task_name} v{version}] Step 9/20: Generating mutation suite...")
-                mutants = agents.run_mutation_suite_agent(
-                    instruction_md=instruction_md,
-                    reference_py=reference_py,
-                    deployed_program_py=deployed_py,
-                )
-
-                # Step 10: Integrate schema & verifier
-                self._set_task_step(task_id, "VERIFYING", 10, f"[{task_name} v{version}] Step 10/20: Integrating schema & generating expected answers...")
-                ver_out = agents.run_cross_check_and_verifier_agent(
-                    instruction_md=instruction_md,
-                    reference_py=reference_py,
-                    cases_py=cases_py,
-                    sample_names=sample_names,
-                    learned_context=task_ctx,
-                )
-                (package_dir / "tests" / "cases.py").write_text(ver_out["cases_py"], encoding="utf-8")
-                (package_dir / "tests" / "verify.py").write_text(ver_out["verify_py"], encoding="utf-8")
-                _write_executable(package_dir / "tests" / "test.sh", ver_out["test.sh"])
-                _generate_expected_answers_step8(package_dir)
-
-                # Step 11: Run Oracle (serialized via perf_sem)
-                self._set_task_step(task_id, "VERIFYING", 11, f"[{task_name} v{version}] Step 11/20: Running Oracle Gate...")
-                oracle_dir = scratch_dir / "oracle"
-                shutil.rmtree(oracle_dir, ignore_errors=True)
-                shutil.copytree(package_dir, oracle_dir)
-                oracle_res = _execute_harbor_task(
-                    task_dir=oracle_dir,
-                    agent_mode="oracle",
-                    custom_grade_cmd=custom_cmd,
-                    perf_sem=self.perf_sem,
-                )
-                ref_margin = round(max(0.0, 1.0 - (oracle_res["duration_sec"] / 120.0)), 3)
-                memory_db.upsert_solver_run(
-                    task_id=task_id,
-                    version=version,
-                    slot="oracle",
-                    model_name="reference.py",
-                    reward=oracle_res["reward"],
-                    checks_passed=oracle_res["checks_passed"],
-                    checks_failed=oracle_res["checks_failed"],
-                    failure_family=oracle_res["failure_family"],
-                    patch_lines=oracle_res["patch_lines"],
-                    run_status="PASS (1)" if oracle_res["reward"] == 1 else "FAIL (0)",
-                    duration_sec=oracle_res["duration_sec"],
-                    raw_logs=oracle_res["raw_logs"],
-                )
-                memory_db.update_task_fields(
-                    task_id, oracle_reward=oracle_res["reward"], ref_runtime_margin=ref_margin
-                )
-                if oracle_res["reward"] != 1:
-                    memory_db.log_activity(
-                        f"[{task_name} v{version}] Oracle FAILED — rebuilding in v{version + 1}",
-                        batch_id=self.batch_id,
-                        task_id=task_id,
-                        step=11,
-                        level="WARN",
+                    team_mode = memory_db.build_team_mode()
+                    task_ctx = memory_db.get_memory_context_for_agents(
+                        task_id=task_id, exclude_batch_id=self.batch_id
                     )
-                    hardening_feedback = f"Oracle failed on v{version}. Logs:\n{oracle_res['raw_logs'][:2500]}"
-                    version += 1
-                    continue
+                    base_snap = memory_db.snapshot_llm_context()
 
-                # Step 12: Run NOP
-                self._set_task_step(task_id, "VERIFYING", 12, f"[{task_name} v{version}] Step 12/20: Running NOP Gate...")
-                nop_dir = scratch_dir / "nop"
-                shutil.rmtree(nop_dir, ignore_errors=True)
-                shutil.copytree(package_dir, nop_dir)
-                nop_res = _execute_harbor_task(
-                    task_dir=nop_dir,
-                    agent_mode="nop",
-                    custom_grade_cmd=custom_cmd,
-                    perf_sem=self.perf_sem,
-                )
-                memory_db.upsert_solver_run(
-                    task_id=task_id,
-                    version=version,
-                    slot="nop",
-                    model_name="unmodified-starter",
-                    reward=nop_res["reward"],
-                    checks_passed=nop_res["checks_passed"],
-                    checks_failed=nop_res["checks_failed"],
-                    failure_family=nop_res["failure_family"],
-                    patch_lines=0,
-                    run_status="FAIL (0)" if nop_res["reward"] == 0 else "PASS (1)",
-                    duration_sec=nop_res["duration_sec"],
-                    raw_logs=nop_res["raw_logs"],
-                )
-                memory_db.update_task_fields(task_id, nop_reward=nop_res["reward"])
-                if nop_res["reward"] != 0:
-                    memory_db.log_activity(
-                        f"[{task_name} v{version}] NOP passed (reward=1)! Tightening defects in v{version + 1}",
-                        batch_id=self.batch_id,
-                        task_id=task_id,
-                        step=12,
-                        level="WARN",
-                    )
-                    hardening_feedback = "NOP passed (reward=1). Inject deeper structural defects across all axes."
-                    version += 1
-                    continue
+                    _STEP_LOG = {
+                        "role-spec": "spec",
+                        "role-reference": "reference",
+                        "role-cases": "cases",
+                        "role-defect": "defect",
+                        "role-integrate": "verifier",
+                        "role-mutate": "mutations",
+                    }
 
-                # Grade Mutations against verify.py
-                mut_results: List[Dict[str, Any]] = []
-                killed = 0
-                for idx, m in enumerate(mutants, start=1):
-                    mdir = scratch_dir / f"mut-{idx}"
-                    shutil.rmtree(mdir, ignore_errors=True)
-                    shutil.copytree(package_dir, mdir)
-                    (mdir / "environment" / "deployed_program.py").write_text(m["code"], encoding="utf-8")
-                    try:
-                        mr = _execute_harbor_task(
-                            task_dir=mdir,
-                            agent_mode="nop",
-                            custom_grade_cmd=custom_cmd,
-                            perf_sem=self.perf_sem,
+                    def _role_run(role: str, fn: Any, **kwargs: Any) -> Any:
+                        # Swarm only: role→key map. Parallel: one sticky key per builder — no role UI.
+                        step_name = _STEP_LOG.get(role, role.replace("role-", ""))
+                        if team_mode == "swarm":
+                            idx = memory_db.api_key_index_for_slot(role)
+                            label = f"swarm {step_name} (key#{idx + 1})"
+                        else:
+                            idx = memory_db.api_key_index_for_slot(worker_slot)
+                            label = f"{worker_slot} {step_name} (key#{idx + 1})"
+                        memory_db.log_activity(
+                            f"[{task_name} v{version}] {label} starting",
+                            batch_id=self.batch_id,
+                            task_id=task_id,
+                            step=int((memory_db.get_task(task_id) or {}).get("current_step", 4)),
+                            level="INFO",
                         )
+                        return memory_db.run_with_llm_context(
+                            base_snap, fn, api_key_index=idx, **kwargs
+                        )
+
+                    # Step 4: public spec
+                    self._set_task_step(
+                        task_id,
+                        "BUILDING",
+                        4,
+                        f"[{task_name} v{version}] Step 4/20: Writing instruction.md...",
+                    )
+                    instruction_md = _role_run(
+                        "role-spec",
+                        agents.run_main_spec_agent,
+                        concept=concept,
+                        learned_context=task_ctx,
+                        hardening_feedback=hardening_feedback,
+                    )
+                    (package_dir / "instruction.md").write_text(instruction_md, encoding="utf-8")
+                    (package_dir / "task.toml").write_text(_render_task_toml(task_name, version), encoding="utf-8")
+
+                    placeholder_samples = ["public_sample_1.json", "public_sample_2.json"]
+
+                    if team_mode == "swarm":
+                        # Faster assembly: Reference ∥ Cases, then Defect overlaps remaining Cases.
+                        self._set_task_step(
+                            task_id,
+                            "BUILDING",
+                            5,
+                            f"[{task_name} v{version}] Steps 5-7/20: Team parallel — reference ∥ cases (+ defect when ready)...",
+                        )
+                        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="team-par") as team_pool:
+                            f_ref = team_pool.submit(
+                                _role_run,
+                                "role-reference",
+                                agents.run_main_reference_agent,
+                                concept=concept,
+                                instruction_md=instruction_md,
+                                learned_context=task_ctx,
+                            )
+                            f_cases = team_pool.submit(
+                                _role_run,
+                                "role-cases",
+                                agents.run_independent_test_agent,
+                                instruction_md=instruction_md,
+                                sample_names=placeholder_samples,
+                                learned_context=task_ctx,
+                            )
+                            ref_out = f_ref.result()
+                            reference_py = ref_out["reference_py"]
+                            (package_dir / "solution" / "reference.py").write_text(reference_py, encoding="utf-8")
+                            _write_executable(package_dir / "solution" / "solve.sh", ref_out["solve_sh"])
+
+                            self._set_task_step(
+                                task_id,
+                                "BUILDING",
+                                6,
+                                f"[{task_name} v{version}] Step 6/20: Defect lead overlapping cases...",
+                            )
+                            f_defect = team_pool.submit(
+                                _role_run,
+                                "role-defect",
+                                agents.run_main_defective_starter_agent,
+                                concept=concept,
+                                instruction_md=instruction_md,
+                                reference_py=reference_py,
+                                learned_context=task_ctx,
+                            )
+                            cases_py = f_cases.result()
+                            starter_out = f_defect.result()
+                        self._set_task_step(
+                            task_id,
+                            "BUILDING",
+                            7,
+                            f"[{task_name} v{version}] Step 7/20: Cases+defect delivered by team leads",
+                        )
+                    else:
+                        self._set_task_step(
+                            task_id,
+                            "BUILDING",
+                            5,
+                            f"[{task_name} v{version}] Step 5/20: Building reference solution...",
+                        )
+                        ref_out = _role_run(
+                            "role-reference",
+                            agents.run_main_reference_agent,
+                            concept=concept,
+                            instruction_md=instruction_md,
+                            learned_context=task_ctx,
+                        )
+                        reference_py = ref_out["reference_py"]
+                        (package_dir / "solution" / "reference.py").write_text(reference_py, encoding="utf-8")
+                        _write_executable(package_dir / "solution" / "solve.sh", ref_out["solve_sh"])
+
+                        self._set_task_step(
+                            task_id,
+                            "BUILDING",
+                            6,
+                            f"[{task_name} v{version}] Step 6/20: Deriving defective starter...",
+                        )
+                        starter_out = _role_run(
+                            "role-defect",
+                            agents.run_main_defective_starter_agent,
+                            concept=concept,
+                            instruction_md=instruction_md,
+                            reference_py=reference_py,
+                            learned_context=task_ctx,
+                        )
+
+                    deployed_py = starter_out["deployed_program_py"]
+                    (package_dir / "environment" / "deployed_program.py").write_text(deployed_py, encoding="utf-8")
+                    (package_dir / "tests" / "original.py.txt").write_text(deployed_py, encoding="utf-8")
+                    (package_dir / "environment" / "Dockerfile").write_text(_render_dockerfile(), encoding="utf-8")
+
+                    samples_dir = package_dir / "environment" / "samples"
+                    sample_names: List[str] = []
+                    for sname, scontent in starter_out["samples"].items():
+                        (samples_dir / sname).write_text(scontent, encoding="utf-8")
+                        sample_names.append(sname)
+                    if not sample_names:
+                        sample_names = list(placeholder_samples)
+
+                    if team_mode != "swarm":
+                        self._set_task_step(
+                            task_id,
+                            "BUILDING",
+                            7,
+                            f"[{task_name} v{version}] Steps 7-8/20: Independent verifier cases...",
+                        )
+                        cases_py = _role_run(
+                            "role-cases",
+                            agents.run_independent_test_agent,
+                            instruction_md=instruction_md,
+                            sample_names=sample_names,
+                            learned_context=task_ctx,
+                        )
+
+                    # Step 10: verifier ∥ mutations (mutations only need ref+defect)
+                    self._set_task_step(
+                        task_id,
+                        "VERIFYING",
+                        10,
+                        f"[{task_name} v{version}] Step 10/20: Building verifier (+ mutations in parallel)...",
+                    )
+                    mut_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mut-bg")
+                    mut_future = mut_executor.submit(
+                        _role_run,
+                        "role-mutate",
+                        agents.run_mutation_suite_agent,
+                        instruction_md=instruction_md,
+                        reference_py=reference_py,
+                        deployed_program_py=deployed_py,
+                    )
+                    ver_out = _role_run(
+                        "role-integrate",
+                        agents.run_cross_check_and_verifier_agent,
+                        instruction_md=instruction_md,
+                        reference_py=reference_py,
+                        cases_py=cases_py,
+                        sample_names=sample_names,
+                        learned_context=task_ctx,
+                    )
+                    (package_dir / "tests" / "cases.py").write_text(ver_out["cases_py"], encoding="utf-8")
+                    (package_dir / "tests" / "verify.py").write_text(ver_out["verify_py"], encoding="utf-8")
+                    test_sh = str(ver_out.get("test.sh") or ver_out.get("test_sh") or "")
+                    if not test_sh.strip():
+                        raise RuntimeError("Verifier agent returned empty test.sh")
+                    _write_executable(package_dir / "tests" / "test.sh", test_sh)
+
+                    # Gate Harbor: refuse to grade incomplete packages
+                    artifact_errors: List[str] = []
+                    if len(reference_py) < 200:
+                        artifact_errors.append("reference.py too small")
+                    if len(deployed_py) < 200:
+                        artifact_errors.append("deployed_program.py too small")
+                    if not (package_dir / "tests" / "cases.py").exists():
+                        artifact_errors.append("missing tests/cases.py")
+                    if not (package_dir / "tests" / "verify.py").exists():
+                        artifact_errors.append("missing tests/verify.py")
+                    if not (package_dir / "tests" / "test.sh").exists():
+                        artifact_errors.append("missing tests/test.sh")
+                    if not (package_dir / "instruction.md").exists():
+                        artifact_errors.append("missing instruction.md")
+                    if artifact_errors:
+                        raise RuntimeError(
+                            "Package artifacts incomplete before Harbor: " + "; ".join(artifact_errors)
+                        )
+
+                    _generate_expected_answers_step8(package_dir)
+
+                    # Step 11: Run Oracle (serialized via perf_sem)
+                    self._set_task_step(task_id, "VERIFYING", 11, f"[{task_name} v{version}] Step 11/20: Running Oracle Gate...")
+                    oracle_dir = scratch_dir / "oracle"
+                    shutil.rmtree(oracle_dir, ignore_errors=True)
+                    shutil.copytree(package_dir, oracle_dir)
+                    oracle_res = _execute_harbor_task(
+                        task_dir=oracle_dir,
+                        agent_mode="oracle",
+                        custom_grade_cmd=custom_cmd,
+                        perf_sem=self.perf_sem,
+                    )
+                    ref_margin = round(max(0.0, 1.0 - (oracle_res["duration_sec"] / 120.0)), 3)
+                    memory_db.upsert_solver_run(
+                        task_id=task_id,
+                        version=version,
+                        slot="oracle",
+                        model_name="reference.py",
+                        reward=oracle_res["reward"],
+                        checks_passed=oracle_res["checks_passed"],
+                        checks_failed=oracle_res["checks_failed"],
+                        failure_family=oracle_res["failure_family"],
+                        patch_lines=oracle_res["patch_lines"],
+                        run_status="PASS (1)" if oracle_res["reward"] == 1 else "FAIL (0)",
+                        duration_sec=oracle_res["duration_sec"],
+                        raw_logs=oracle_res["raw_logs"],
+                    )
+                    memory_db.update_task_fields(
+                        task_id, oracle_reward=oracle_res["reward"], ref_runtime_margin=ref_margin
+                    )
+                    if oracle_res["reward"] != 1:
+                        memory_db.log_activity(
+                            f"[{task_name} v{version}] Oracle FAILED — rebuilding in v{version + 1}",
+                            batch_id=self.batch_id,
+                            task_id=task_id,
+                            step=11,
+                            level="WARN",
+                        )
+                        mut_executor.shutdown(wait=False, cancel_futures=True)
+                        hardening_feedback = f"Oracle failed on v{version}. Logs:\n{oracle_res['raw_logs'][:2500]}"
+                        version += 1
+                        continue
+
+                    # Step 12: Run NOP
+                    self._set_task_step(task_id, "VERIFYING", 12, f"[{task_name} v{version}] Step 12/20: Running NOP Gate...")
+                    nop_dir = scratch_dir / "nop"
+                    shutil.rmtree(nop_dir, ignore_errors=True)
+                    shutil.copytree(package_dir, nop_dir)
+                    nop_res = _execute_harbor_task(
+                        task_dir=nop_dir,
+                        agent_mode="nop",
+                        custom_grade_cmd=custom_cmd,
+                        perf_sem=self.perf_sem,
+                    )
+                    memory_db.upsert_solver_run(
+                        task_id=task_id,
+                        version=version,
+                        slot="nop",
+                        model_name="unmodified-starter",
+                        reward=nop_res["reward"],
+                        checks_passed=nop_res["checks_passed"],
+                        checks_failed=nop_res["checks_failed"],
+                        failure_family=nop_res["failure_family"],
+                        patch_lines=0,
+                        run_status="FAIL (0)" if nop_res["reward"] == 0 else "PASS (1)",
+                        duration_sec=nop_res["duration_sec"],
+                        raw_logs=nop_res["raw_logs"],
+                    )
+                    memory_db.update_task_fields(task_id, nop_reward=nop_res["reward"])
+                    if nop_res["reward"] != 0:
+                        memory_db.log_activity(
+                            f"[{task_name} v{version}] NOP passed (reward=1)! Tightening defects in v{version + 1}",
+                            batch_id=self.batch_id,
+                            task_id=task_id,
+                            step=12,
+                            level="WARN",
+                        )
+                        mut_executor.shutdown(wait=False, cancel_futures=True)
+                        hardening_feedback = "NOP passed (reward=1). Inject deeper structural defects across all axes."
+                        version += 1
+                        continue
+
+                    # Collect deferred mutation suite (generated during Oracle/NOP), then grade.
+                    self._set_task_step(
+                        task_id, "VERIFYING", 9, f"[{task_name} v{version}] Step 9/20: Collecting mutation suite..."
+                    )
+                    try:
+                        mutants = mut_future.result(timeout=180)
+                    except Exception as mut_exc:
+                        memory_db.log_activity(
+                            f"[{task_name} v{version}] Mutation suite deferred-fail (continuing): {mut_exc}",
+                            batch_id=self.batch_id,
+                            task_id=task_id,
+                            step=9,
+                            level="WARN",
+                        )
+                        mutants = []
                     finally:
+                        mut_executor.shutdown(wait=False, cancel_futures=True)
+
+                    mut_results: List[Dict[str, Any]] = []
+                    killed = 0
+
+                    def _grade_mutant(item: Any) -> Dict[str, Any]:
+                        idx, m = item
+                        mdir = scratch_dir / f"mut-{idx}"
                         shutil.rmtree(mdir, ignore_errors=True)
-                    was_killed = mr["reward"] == 0
-                    if was_killed:
-                        killed += 1
-                    mut_results.append(
-                        {
-                            "name": m["name"],
-                            "defect_focus": m["defect_focus"],
-                            "reward": mr["reward"],
-                            "killed": was_killed,
-                            "checks_failed": mr["checks_failed"],
-                        }
+                        shutil.copytree(package_dir, mdir)
+                        (mdir / "environment" / "deployed_program.py").write_text(m["code"], encoding="utf-8")
+                        try:
+                            mr = _execute_harbor_task(
+                                task_dir=mdir,
+                                agent_mode="nop",
+                                custom_grade_cmd=custom_cmd,
+                                perf_sem=self.perf_sem,
+                            )
+                        finally:
+                            shutil.rmtree(mdir, ignore_errors=True)
+                        return {"idx": idx, "mutant": m, "mr": mr}
+
+                    mut_workers = max(1, min(len(mutants) or 1, int(self.batch.get("perf_graders", 2) or 2)))
+                    graded_muts: List[Dict[str, Any]] = []
+                    if mutants:
+                        with ThreadPoolExecutor(max_workers=mut_workers, thread_name_prefix="mut-grade") as mpool:
+                            graded_muts = list(mpool.map(_grade_mutant, list(enumerate(mutants, start=1))))
+
+                    for gm in graded_muts:
+                        idx = int(gm["idx"])
+                        m = gm["mutant"]
+                        mr = gm["mr"]
+                        was_killed = mr["reward"] == 0
+                        if was_killed:
+                            killed += 1
+                        mut_results.append(
+                            {
+                                "name": m["name"],
+                                "defect_focus": m["defect_focus"],
+                                "reward": mr["reward"],
+                                "killed": was_killed,
+                                "checks_failed": mr["checks_failed"],
+                            }
+                        )
+
+                    memory_db.update_task_fields(
+                        task_id,
+                        mutation_killed=killed,
+                        mutation_total=len(mut_results),
+                        mutation_results_json=json.dumps(mut_results),
                     )
 
-                memory_db.update_task_fields(
-                    task_id,
-                    mutation_killed=killed,
-                    mutation_total=len(mut_results),
-                    mutation_results_json=json.dumps(mut_results),
-                )
+                    # Step 13: Run package checks
+                    self._set_task_step(task_id, "VERIFYING", 13, f"[{task_name} v{version}] Step 13/20: Running package checks...")
+                    pkg_chk = _run_package_checks_step13(package_dir)
+                    memory_db.update_task_fields(
+                        task_id,
+                        package_quality=pkg_chk["quality_score"],
+                        audit_report_json=json.dumps(pkg_chk),
+                        package_files_json=json.dumps(pkg_chk["files"]),
+                    )
+                    if not pkg_chk["passed"]:
+                        raise RuntimeError(f"Package check failed: {'; '.join(pkg_chk['errors'])}")
 
-                # Step 13: Run package checks
-                self._set_task_step(task_id, "VERIFYING", 13, f"[{task_name} v{version}] Step 13/20: Running package checks...")
-                pkg_chk = _run_package_checks_step13(package_dir)
-                memory_db.update_task_fields(
-                    task_id,
-                    package_quality=pkg_chk["quality_score"],
-                    audit_report_json=json.dumps(pkg_chk),
-                    package_files_json=json.dumps(pkg_chk["files"]),
-                )
-                if not pkg_chk["passed"]:
-                    raise RuntimeError(f"Package check failed: {'; '.join(pkg_chk['errors'])}")
+                    # Step 14: Freeze hashes
+                    self._set_task_step(task_id, "VERIFYING", 14, f"[{task_name} v{version}] Step 14/20: Freezing SHA-256 hashes...")
+                    frozen = _compute_frozen_hashes(package_dir)
+                    memory_db.update_task_fields(task_id, frozen_hashes_json=json.dumps(frozen))
+                    memory_db.compute_candidate_ranking(task_id)
 
-                # Step 14: Freeze hashes
-                self._set_task_step(task_id, "VERIFYING", 14, f"[{task_name} v{version}] Step 14/20: Freezing SHA-256 hashes...")
-                frozen = _compute_frozen_hashes(package_dir)
-                memory_db.update_task_fields(task_id, frozen_hashes_json=json.dumps(frozen))
-                memory_db.compute_candidate_ranking(task_id)
+                    memory_db.upsert_worker_job(
+                        job_id=job_id,
+                        batch_id=self.batch_id,
+                        task_id=task_id,
+                        worker_pool="builder",
+                        worker_slot=worker_slot,
+                        role="Builder & Verifier",
+                        step=14,
+                        status="DONE",
+                        detail=f"Oracle=1, NOP=0, Mutants={killed}/{len(mut_results)} killed",
+                    )
+                    memory_db.log_activity(
+                        f"[{task_name} v{version}] Passed Oracle=1, NOP=0, Mutants {killed}/{len(mut_results)} -> ready for Calibration",
+                        batch_id=self.batch_id,
+                        task_id=task_id,
+                        step=14,
+                        level="SUCCESS",
+                    )
+                    memory_db.promote_patterns_after_gate_success(
+                        task_id,
+                        detail=f"Oracle=1 NOP=0 mutants={killed}/{len(mut_results)} task={task_name}",
+                    )
+                    return True
 
-                memory_db.upsert_worker_job(
-                    job_id=job_id,
-                    batch_id=self.batch_id,
-                    task_id=task_id,
-                    worker_pool="builder",
-                    worker_slot=worker_slot,
-                    role="Builder & Verifier",
-                    step=14,
-                    status="DONE",
-                    detail=f"Oracle=1, NOP=0, Mutants={killed}/{len(mut_results)} killed",
-                )
-                memory_db.log_activity(
-                    f"[{task_name} v{version}] Passed Oracle=1, NOP=0, Mutants {killed}/{len(mut_results)} -> ready for Calibration",
-                    batch_id=self.batch_id,
-                    task_id=task_id,
-                    step=14,
-                    level="SUCCESS",
-                )
-                return True
+                except Exception as exc:
+                    # Retryable LLM/protocol/timeout failures bump revision instead of instant retire.
+                    if memory_db.is_retryable_llm_error(exc) and version < max_rev:
+                        memory_db.log_activity(
+                            f"[{task_name} v{version}] Retryable build error — revising to v{version + 1}: {exc}",
+                            batch_id=self.batch_id,
+                            task_id=task_id,
+                            step=int((memory_db.get_task(task_id) or {}).get("current_step", 4)),
+                            level="WARN",
+                        )
+                        memory_db.record_protocol_failure("build_retry", str(exc)[:240])
+                        hardening_feedback = (
+                            f"Previous build attempt failed with retryable LLM/protocol error:\n{exc}\n"
+                            "Regenerate complete artifacts as compact JSON/Markdown only. No tool calls."
+                        )
+                        version += 1
+                        continue
+                    memory_db.upsert_worker_job(
+                        job_id=job_id,
+                        batch_id=self.batch_id,
+                        task_id=task_id,
+                        worker_pool="builder",
+                        worker_slot=worker_slot,
+                        role="Builder & Verifier",
+                        step=int((memory_db.get_task(task_id) or {}).get("current_step", 4)),
+                        status="FAILED",
+                        detail=str(exc),
+                    )
+                    memory_db.decay_unhelpful_patterns(str(exc))
+                    memory_db.retire_task(
+                        task_id,
+                        reason=f"Build/Verify error: {exc}",
+                        calibration_evidence=str(exc),
+                        useful_components=[
+                            rel
+                            for rel in ("instruction.md", "solution/reference.py")
+                            if (package_dir / rel).exists()
+                        ],
+                        lessons_learned=(
+                            "Emit complete JSON artifacts only; reference.py needs CLI main; never tool_call/exploration prose."
+                        ),
+                    )
+                    return False
 
+            memory_db.decay_unhelpful_patterns("exhausted revision budget before oracle/nop")
             memory_db.retire_task(
                 task_id,
                 reason="Exhausted revision budget before passing Oracle + NOP gates",
-                calibration_evidence="Failed Oracle=1 or NOP=0 repeatedly",
+                calibration_evidence="Failed Oracle=1/NOP=0 or retryable LLM errors repeatedly",
                 useful_components=["instruction.md" if (package_dir / "instruction.md").exists() else ""],
-                lessons_learned="Verify reference and independent cases oracle parity before heavy defect injection.",
+                lessons_learned=(
+                    "On LLM protocol failures, retry with JSON-only + complete reference.py CLI main before defect injection."
+                ),
             )
             return False
 
@@ -964,6 +1220,7 @@ class BatchFunnelEngine:
                 status="FAILED",
                 detail=str(exc),
             )
+            memory_db.decay_unhelpful_patterns(str(exc))
             memory_db.retire_task(
                 task_id,
                 reason=f"Build/Verify error: {exc}",
@@ -973,7 +1230,9 @@ class BatchFunnelEngine:
                     for rel in ("instruction.md", "solution/reference.py")
                     if (package_dir / rel).exists()
                 ],
-                lessons_learned="Ensure schema parity across independent cases.py and reference.py.",
+                lessons_learned=(
+                    "Emit complete JSON artifacts only; reference.py needs CLI main; never tool_call/exploration prose."
+                ),
             )
             return False
 
@@ -1009,7 +1268,9 @@ class BatchFunnelEngine:
         )
         proxy_models = [m.strip() for m in proxy_raw.split(",") if m.strip()][:2]
 
-        memory_db.set_llm_context(batch_id=self.batch_id, task_id=task_id)
+        memory_db.set_llm_context(
+            batch_id=self.batch_id, task_id=task_id, worker_slot=worker_slot
+        )
         job_id = memory_db.upsert_worker_job(
             batch_id=self.batch_id,
             task_id=task_id,
@@ -1042,16 +1303,21 @@ class BatchFunnelEngine:
                     "difficulty_clusters": json.loads(task.get("difficulty_clusters_json") or "[]"),
                 }
 
-                # --- STEP 15: Run 5 isolated blind solvers ---
-                self._set_task_step(task_id, "CALIBRATING", 15, f"[{task_name} v{version}] Step 15/20: Running 5 isolated blind solvers...")
-                blind_runs: List[Dict[str, Any]] = []
-                blind_patches: List[str] = []
-                blind_pass_count = 0
+                # --- STEP 15: Run 5 isolated blind solvers (parallel across key pool) ---
+                self._set_task_step(
+                    task_id,
+                    "CALIBRATING",
+                    15,
+                    f"[{task_name} v{version}] Step 15/20: Running 5 blind solvers in parallel...",
+                )
+                ok, _ = self._check_budget_or_stop()
+                if not ok or self._target_reached():
+                    return
 
-                for idx in range(1, 6):
-                    ok, _ = self._check_budget_or_stop()
-                    if not ok or self._target_reached():
-                        return
+                calib_snap = memory_db.snapshot_llm_context()
+                key_n = max(1, memory_db.api_key_pool_size())
+
+                def _run_one_blind(idx: int) -> Dict[str, Any]:
                     slot = f"blind-{idx}"
                     model_name = blind_slots[idx - 1]
                     bdir = scratch_dir / slot
@@ -1071,10 +1337,14 @@ class BatchFunnelEngine:
                         reward=0,
                         run_status="RUNNING",
                     )
-                    solve_res = agents.run_blind_solver_agent(
-                        slot=slot, model_name=model_name, blind_dir=bdir
+                    solve_res = memory_db.run_with_llm_context(
+                        calib_snap,
+                        agents.run_blind_solver_agent,
+                        api_key_index=(idx - 1) % key_n,
+                        slot=slot,
+                        model_name=model_name,
+                        blind_dir=bdir,
                     )
-                    blind_patches.append(solve_res.get("repaired_code", ""))
 
                     grade_dir = scratch_dir / f"grade-{slot}"
                     shutil.rmtree(grade_dir, ignore_errors=True)
@@ -1094,8 +1364,6 @@ class BatchFunnelEngine:
                         shutil.rmtree(grade_dir, ignore_errors=True)
 
                     reward = int(g_res["reward"])
-                    if reward == 1:
-                        blind_pass_count += 1
                     memory_db.upsert_solver_run(
                         run_id=rid,
                         task_id=task_id,
@@ -1112,20 +1380,33 @@ class BatchFunnelEngine:
                         raw_logs=g_res["raw_logs"],
                         trajectory=solve_res["trajectory"],
                     )
-                    memory_db.update_task_fields(task_id, blind_pass_count=blind_pass_count)
-                    blind_runs.append(
-                        {
-                            "slot": slot,
-                            "model_name": model_name,
-                            "reward": reward,
-                            "checks_passed": g_res["checks_passed"],
-                            "checks_failed": g_res["checks_failed"],
-                            "failure_family": g_res["failure_family"],
-                            "patch_lines": solve_res["patch_lines"],
-                            "raw_logs": g_res["raw_logs"],
-                            "trajectory": solve_res["trajectory"],
-                        }
-                    )
+                    return {
+                        "idx": idx,
+                        "slot": slot,
+                        "model_name": model_name,
+                        "reward": reward,
+                        "checks_passed": g_res["checks_passed"],
+                        "checks_failed": g_res["checks_failed"],
+                        "failure_family": g_res["failure_family"],
+                        "patch_lines": solve_res["patch_lines"],
+                        "raw_logs": g_res["raw_logs"],
+                        "trajectory": solve_res["trajectory"],
+                        "repaired_code": solve_res.get("repaired_code", ""),
+                    }
+
+                blind_workers = min(5, key_n)
+                with ThreadPoolExecutor(max_workers=blind_workers, thread_name_prefix="blind") as blind_pool:
+                    blind_ordered = list(blind_pool.map(_run_one_blind, range(1, 6)))
+
+                blind_runs: List[Dict[str, Any]] = []
+                blind_patches: List[str] = []
+                blind_pass_count = 0
+                for br in blind_ordered:
+                    if int(br["reward"]) == 1:
+                        blind_pass_count += 1
+                    blind_patches.append(str(br.get("repaired_code") or ""))
+                    blind_runs.append({k: v for k, v in br.items() if k not in {"idx", "repaired_code"}})
+                memory_db.update_task_fields(task_id, blind_pass_count=blind_pass_count)
 
                 # --- STEP 16: Solver-Critic-Fixer Teams + Proxy Models + Red-Team Probe ---
                 self._set_task_step(task_id, "CALIBRATING", 16, f"[{task_name} v{version}] Step 16/20: Running solver-critic-fixer team & proxy models...")
@@ -1381,10 +1662,17 @@ class BatchFunnelEngine:
                         step=20,
                         level="SUCCESS",
                     )
+                    memory_db.promote_patterns_after_gate_success(
+                        task_id,
+                        detail=f"QUALIFIED blind={blind_pass_count}/5 critic={solve_critic} score={score}",
+                    )
                     return
 
                 # Need hardening or retirement
                 if version >= max_rev:
+                    memory_db.decay_unhelpful_patterns(
+                        f"max revisions exhausted blind={blind_pass_count}/5 critic={solve_critic}"
+                    )
                     memory_db.retire_task(
                         task_id,
                         reason=f"Reached max revisions ({max_rev}): blind={blind_pass_count}/5, critic={solve_critic}, ambiguity={ambiguity_failures}",
@@ -1421,7 +1709,9 @@ class BatchFunnelEngine:
                     blind_runs=blind_runs,
                     critic_runs=critic_runs,
                     symptoms=symptoms,
-                    learned_context=memory_db.get_memory_context_for_agents(task_id=task_id),
+                    learned_context=memory_db.get_memory_context_for_agents(
+                        task_id=task_id, exclude_batch_id=self.batch_id
+                    ),
                     version=version,
                 )
 
@@ -1509,11 +1799,57 @@ class BatchFunnelEngine:
           -> Calibration+Hardening Pool -> Qualified Target
         Crash-safe: if resume=True, continues from SQLite state without duplicating completed candidates.
         """
+        try:
+            self._run_funnel_batch_inner(resume=resume)
+        except Exception as exc:
+            memory_db.log_activity(
+                f"Funnel crash recovered for resume: {exc}",
+                batch_id=self.batch_id,
+                step=0,
+                level="ERROR",
+            )
+            memory_db.update_batch(
+                self.batch_id,
+                status="PAUSED",
+                stop_reason=f"Transient funnel error (will auto-resume): {exc}"[:500],
+                elapsed_sec=self._elapsed_sec(),
+            )
+            raise
+
+    def _run_funnel_batch_inner(self, resume: bool = False) -> None:
         gen_total = max(1, int(self.batch.get("generate_candidates", 20)))
         target_q = max(1, int(self.batch.get("target_qualified", 3)))
-        c_design = max(1, int(self.batch.get("concurrent_design", 4)))
-        c_build = max(1, int(self.batch.get("concurrent_builders", 2)))
-        c_calib = max(1, int(self.batch.get("calibration_workers", 3)))
+        # Factory line: one hard build (swarm roles) + saturated design/calib stations.
+        key_cap = max(1, min(8, memory_db.api_key_pool_size()))
+        team_mode = memory_db.build_team_mode()
+        if team_mode == "swarm":
+            c_build = 1  # hardness: one candidate in BUILD; roles fan across keys
+            # Never collapse the other stations — idle keys must keep mining/calibrating.
+            c_design = key_cap
+            c_calib = key_cap
+        else:
+            c_design = max(1, min(key_cap, int(self.batch.get("concurrent_design", key_cap))))
+            c_build = max(1, min(key_cap, int(self.batch.get("concurrent_builders", key_cap))))
+            c_calib = max(1, min(key_cap, int(self.batch.get("calibration_workers", key_cap))))
+        # Always clear leftover RUNNING jobs from a prior pause/crash before queueing work.
+        swept = memory_db.interrupt_running_worker_jobs(
+            batch_id=self.batch_id,
+            reason="funnel restart sweep",
+        )
+        if swept:
+            memory_db.log_activity(
+                f"Cleared {swept} stale RUNNING/QUEUED worker job(s) before funnel start",
+                batch_id=self.batch_id,
+                step=1,
+                level="WARN",
+            )
+        memory_db.log_activity(
+            f"API key pool={key_cap}; team_mode={team_mode}; race_width={memory_db.build_race_width()}; "
+            f"caps D={c_design}/B={c_build}/C={c_calib}",
+            batch_id=self.batch_id,
+            step=1,
+            level="INFO",
+        )
 
         existing_tasks = memory_db.list_tasks(batch_id=self.batch_id, limit=500)
         memory_db.log_activity(
@@ -1524,101 +1860,306 @@ class BatchFunnelEngine:
             level="INFO",
         )
 
-        # Phase 1: Design Remaining Candidates up to generate_candidates
+        # Pipelined funnel: design → build → calib overlap for speed (role-banded API keys).
+        max_calib_slots = max(target_q + 2, int(round(max(2, gen_total * 0.3))))
+        started_build: set = set()
+        started_calib: set = set()
+        build_futs: Dict[Any, str] = {}
+        calib_futs: Dict[Any, str] = {}
+        build_slot_i = 0
+        calib_slot_i = 0
+
+        def _submit_builds(build_pool: ThreadPoolExecutor, limit: int) -> None:
+            nonlocal build_slot_i
+            tasks = memory_db.list_tasks(batch_id=self.batch_id, limit=500)
+            design_ready = [
+                t
+                for t in tasks
+                if t["stage"] in {"WAITING", "DESIGNING"} and t["task_id"] not in started_build
+            ]
+            design_ready.sort(key=lambda x: float(x.get("ranking_score") or 0.0), reverse=True)
+            already = [
+                t
+                for t in tasks
+                if t["stage"] in {"BUILDING", "VERIFYING"} and t["task_id"] not in started_build
+            ]
+            queue = already + design_ready
+            for t in queue:
+                if len(started_build) >= limit:
+                    break
+                tid = t["task_id"]
+                if tid in started_build:
+                    continue
+                started_build.add(tid)
+                build_slot_i += 1
+                fut = build_pool.submit(
+                    self._build_and_verify_candidate,
+                    tid,
+                    f"builder-{(build_slot_i % c_build) + 1}",
+                    int(t.get("version") or 1),
+                )
+                build_futs[fut] = tid
+                memory_db.log_activity(
+                    f"Pipeline: queued build for `{t.get('task_name')}`",
+                    batch_id=self.batch_id,
+                    task_id=tid,
+                    step=4,
+                    level="INFO",
+                )
+
+        def _submit_calibs(calib_pool: ThreadPoolExecutor) -> None:
+            nonlocal calib_slot_i
+            if self._target_reached():
+                return
+            tasks = memory_db.list_tasks(batch_id=self.batch_id, limit=500)
+            ready = [
+                t
+                for t in tasks
+                if t["task_id"] not in started_calib
+                and t["stage"] in {"VERIFYING", "CALIBRATING", "HARDENING"}
+                and t.get("oracle_reward") == 1
+                and t.get("nop_reward") == 0
+            ]
+            ready.sort(key=lambda x: float(x.get("ranking_score") or 0.0), reverse=True)
+            for t in ready:
+                if len(started_calib) >= max_calib_slots:
+                    break
+                tid = t["task_id"]
+                if tid in started_calib:
+                    continue
+                started_calib.add(tid)
+                calib_slot_i += 1
+                fut = calib_pool.submit(
+                    self._calibrate_and_harden_candidate,
+                    tid,
+                    f"calib-{(calib_slot_i % c_calib) + 1}",
+                )
+                calib_futs[fut] = tid
+                memory_db.log_activity(
+                    f"Pipeline: queued calibration for `{t.get('task_name')}`",
+                    batch_id=self.batch_id,
+                    task_id=tid,
+                    step=15,
+                    level="INFO",
+                )
+
         needed_design = max(0, gen_total - len(existing_tasks))
-        if needed_design > 0:
-            with ThreadPoolExecutor(max_workers=c_design, thread_name_prefix="design") as pool:
-                futures = [
-                    pool.submit(self._run_design_worker, (i % c_design) + 1)
-                    for i in range(needed_design)
+        build_survivor_target = max(target_q * 4, 8)
+
+        with ThreadPoolExecutor(max_workers=c_calib, thread_name_prefix="calib") as calib_pool:
+            with ThreadPoolExecutor(max_workers=c_build, thread_name_prefix="builder") as build_pool:
+                # Resume in-flight builds immediately.
+                _submit_builds(build_pool, limit=max(gen_total, build_survivor_target))
+
+                if needed_design > 0:
+                    with ThreadPoolExecutor(max_workers=c_design, thread_name_prefix="design") as design_pool:
+                        design_futures = [
+                            design_pool.submit(self._run_design_worker, (i % c_design) + 1)
+                            for i in range(needed_design)
+                        ]
+                        for fut in as_completed(design_futures):
+                            try:
+                                fut.result()
+                            except Exception as exc:
+                                memory_db.log_activity(
+                                    f"Design worker failure (continuing): {exc}",
+                                    batch_id=self.batch_id,
+                                    step=1,
+                                    level="WARN",
+                                )
+                            # Start builds on top designs as they land (don't wait for full wave).
+                            _submit_builds(build_pool, limit=max(build_survivor_target, int(gen_total * 0.85)))
+                            # Drain finished builds and promote into calib early.
+                            done_builds = [f for f in list(build_futs) if f.done()]
+                            for bf in done_builds:
+                                try:
+                                    bf.result()
+                                except Exception as exc:
+                                    memory_db.log_activity(
+                                        f"Build worker failure (continuing): {exc}",
+                                        batch_id=self.batch_id,
+                                        step=4,
+                                        level="WARN",
+                                    )
+                                build_futs.pop(bf, None)
+                                _submit_calibs(calib_pool)
+                            ok, reason = self._check_budget_or_stop()
+                            if not ok:
+                                memory_db.update_batch(self.batch_id, status="STOPPED", stop_reason=reason)
+                                return
+
+                # Final design cut → SPARE for non-queued designs
+                all_tasks = memory_db.list_tasks(batch_id=self.batch_id, limit=500)
+                design_left = [
+                    t
+                    for t in all_tasks
+                    if t["stage"] in {"WAITING", "DESIGNING"} and t["task_id"] not in started_build
                 ]
-                for fut in as_completed(futures):
-                    fut.result()
-                    ok, reason = self._check_budget_or_stop()
-                    if not ok:
-                        memory_db.update_batch(self.batch_id, status="STOPPED", stop_reason=reason)
-                        return
+                design_left.sort(key=lambda x: float(x.get("ranking_score") or 0.0), reverse=True)
+                # Fill remaining build slots up to survivor target, park the rest.
+                _submit_builds(build_pool, limit=max(build_survivor_target, int(len(all_tasks) * 0.85)))
+                for idx, t in enumerate(design_left):
+                    if t["task_id"] in started_build:
+                        continue
+                    memory_db.park_task_as_spare(
+                        t["task_id"],
+                        reason=(
+                            f"Design Review deferred (rank after pipeline); "
+                            f"novelty={t.get('design_novelty')}"
+                        ),
+                    )
+                    memory_db.log_activity(
+                        f"Parked `{t.get('task_name')}` as SPARE (design deferral)",
+                        batch_id=self.batch_id,
+                        task_id=t["task_id"],
+                        step=3,
+                        level="INFO",
+                    )
 
-        # Design Funnel Cut: Keep top ~60% (at least min(len, max(target_q*2, 4))) for Building
-        all_tasks = memory_db.list_tasks(batch_id=self.batch_id, limit=500)
-        design_pool = [t for t in all_tasks if t["stage"] in {"WAITING", "DESIGNING"}]
-        build_survivor_target = max(min(len(design_pool), target_q * 2), int(round(len(design_pool) * 0.6)))
-        design_pool_sorted = sorted(design_pool, key=lambda x: float(x.get("ranking_score") or 0.0), reverse=True)
+                # Finish builds; stream into calibration
+                while build_futs:
+                    for bf in as_completed(list(build_futs.keys())):
+                        try:
+                            bf.result()
+                        except Exception as exc:
+                            memory_db.log_activity(
+                                f"Build worker failure (continuing): {exc}",
+                                batch_id=self.batch_id,
+                                step=4,
+                                level="WARN",
+                            )
+                        build_futs.pop(bf, None)
+                        _submit_calibs(calib_pool)
+                        ok, reason = self._check_budget_or_stop()
+                        if not ok:
+                            memory_db.update_batch(self.batch_id, status="STOPPED", stop_reason=reason)
+                            return
+                        break
 
-        to_build: List[str] = []
-        for idx, t in enumerate(design_pool_sorted):
-            if idx < build_survivor_target:
-                to_build.append(t["task_id"])
-            else:
-                memory_db.retire_task(
-                    t["task_id"],
-                    reason=f"Retired in Design Review Funnel (rank #{idx + 1} below top {build_survivor_target})",
-                    calibration_evidence=f"Design novelty={t.get('design_novelty')}, clusters={len(json.loads(t.get('difficulty_clusters_json') or '[]'))}",
-                    useful_components=["concept_summary"],
-                    lessons_learned="Prioritize higher structural novelty and 4+ coupled independent clusters.",
-                )
-
-        # Include any previously interrupted BUILDING/VERIFYING tasks on resume
-        already_building = [
-            t["task_id"]
-            for t in all_tasks
-            if t["stage"] in {"BUILDING", "VERIFYING"} and t["task_id"] not in to_build
-        ]
-        build_queue = already_building + to_build
-
-        # Phase 2: Bounded Build + Verify Pool (Steps 4-14)
-        if build_queue:
-            with ThreadPoolExecutor(max_workers=c_build, thread_name_prefix="builder") as pool:
-                futures = {
-                    pool.submit(
-                        self._build_and_verify_candidate,
-                        tid,
-                        f"builder-{(i % c_build) + 1}",
-                        int((memory_db.get_task(tid) or {}).get("version", 1)),
-                    ): tid
-                    for i, tid in enumerate(build_queue)
-                }
-                for fut in as_completed(futures):
-                    fut.result()
-                    ok, reason = self._check_budget_or_stop()
-                    if not ok:
-                        memory_db.update_batch(self.batch_id, status="STOPPED", stop_reason=reason)
-                        return
-
-        # Build Funnel Cut: Keep top verified candidates for expensive Calibration
-        refreshed = memory_db.list_tasks(batch_id=self.batch_id, limit=500)
-        calib_candidates = [
-            t
-            for t in refreshed
-            if t["stage"] in {"VERIFYING", "CALIBRATING", "HARDENING"}
-            and t.get("oracle_reward") == 1
-            and t.get("nop_reward") == 0
-        ]
-        calib_candidates.sort(key=lambda x: float(x.get("ranking_score") or 0.0), reverse=True)
-        max_calib_slots = max(target_q + 2, min(len(calib_candidates), int(round(max(2, gen_total * 0.3)))))
-
-        to_calibrate: List[str] = []
-        for idx, t in enumerate(calib_candidates):
-            if idx < max_calib_slots or t["stage"] in {"CALIBRATING", "HARDENING"}:
-                to_calibrate.append(t["task_id"])
-            else:
-                memory_db.retire_task(
-                    t["task_id"],
-                    reason=f"Retired in Build Funnel Cut (rank #{idx + 1} above calibration slot limit)",
-                    calibration_evidence=f"Oracle=1, NOP=0, Mutants={t.get('mutation_killed')}/{t.get('mutation_total')}",
-                    useful_components=["instruction.md", "solution/reference.py", "tests/cases.py"],
-                    lessons_learned="Preserve Oracle+NOP verified tasks as high-value archive spares.",
-                )
-
-        # Phase 3: Calibration + Structural Hardening + Qualification Pool (Steps 15-20)
-        if to_calibrate and not self._target_reached():
-            with ThreadPoolExecutor(max_workers=c_calib, thread_name_prefix="calib") as pool:
-                futures = [
-                    pool.submit(self._calibrate_and_harden_candidate, tid, f"calib-{(i % c_calib) + 1}")
-                    for i, tid in enumerate(to_calibrate)
+                # Park oracle-passed surplus beyond calib slots
+                refreshed = memory_db.list_tasks(batch_id=self.batch_id, limit=500)
+                surplus = [
+                    t
+                    for t in refreshed
+                    if t.get("oracle_reward") == 1
+                    and t.get("nop_reward") == 0
+                    and t["task_id"] not in started_calib
+                    and t["stage"] in {"VERIFYING", "CALIBRATING", "HARDENING", "SPARE"}
                 ]
-                for fut in as_completed(futures):
-                    fut.result()
+                surplus.sort(key=lambda x: float(x.get("ranking_score") or 0.0), reverse=True)
+                for t in surplus:
+                    if len(started_calib) < max_calib_slots:
+                        _submit_calibs(calib_pool)
+                        continue
+                    if t["stage"] != "SPARE":
+                        memory_db.park_task_as_spare(
+                            t["task_id"],
+                            reason=(
+                                f"Build Funnel deferred above calib slots={max_calib_slots}; "
+                                f"Oracle=1 NOP=0"
+                            ),
+                        )
+
+                # Wait for calibrations
+                while calib_futs and not self._target_reached():
+                    for cf in as_completed(list(calib_futs.keys())):
+                        try:
+                            cf.result()
+                        except Exception as exc:
+                            memory_db.log_activity(
+                                f"Calibration worker failure (continuing): {exc}",
+                                batch_id=self.batch_id,
+                                step=15,
+                                level="WARN",
+                            )
+                        calib_futs.pop(cf, None)
+                        if self._target_reached():
+                            break
+                        break
+
+        # Phase 3b: Spare re-entry — if qualification target unmet, revive SPARE pool.
+        ok, stop_reason = self._check_budget_or_stop()
+        if ok and not self._target_reached():
+            spares = memory_db.list_spare_tasks(self.batch_id, limit=80)
+            if spares:
+                spare_calib = [
+                    t
+                    for t in spares
+                    if t.get("oracle_reward") == 1 and t.get("nop_reward") == 0
+                ]
+                spare_build = [
+                    t
+                    for t in spares
+                    if not (t.get("oracle_reward") == 1 and t.get("nop_reward") == 0)
+                ]
+                need = max(0, target_q - self._qualified_count())
+                # Prefer oracle-passed spares for expensive calib; then design spares for build.
+                revive_calib = spare_calib[: max(need + 1, min(len(spare_calib), 4))]
+                revive_build = spare_build[: max(need * 2, min(len(spare_build), 6))]
+
+                if revive_calib or revive_build:
+                    memory_db.log_activity(
+                        f"Spare re-entry: promoting {len(revive_calib)} oracle SPARE→calib, "
+                        f"{len(revive_build)} design SPARE→build (need {need} more QUALIFIED)",
+                        batch_id=self.batch_id,
+                        step=14,
+                        level="INFO",
+                    )
+
+                if revive_build and not self._target_reached():
+                    for t in revive_build:
+                        memory_db.update_task_fields(
+                            t["task_id"], stage="WAITING", status="ACTIVE", reject_reason=""
+                        )
+                    with ThreadPoolExecutor(max_workers=c_build, thread_name_prefix="spare-build") as pool:
+                        futures = {
+                            pool.submit(
+                                self._build_and_verify_candidate,
+                                t["task_id"],
+                                f"spare-builder-{(i % c_build) + 1}",
+                                int(t.get("version") or 1),
+                            ): t["task_id"]
+                            for i, t in enumerate(revive_build)
+                        }
+                        for fut in as_completed(futures):
+                            fut.result()
+                            ok, reason = self._check_budget_or_stop()
+                            if not ok or self._target_reached():
+                                break
+
+                    # Newly verified spares join calib queue
+                    refreshed_spares = memory_db.list_tasks(batch_id=self.batch_id, limit=500)
+                    newly_ready = [
+                        t
+                        for t in refreshed_spares
+                        if t["task_id"] in {x["task_id"] for x in revive_build}
+                        and t.get("oracle_reward") == 1
+                        and t.get("nop_reward") == 0
+                        and t["stage"] in {"VERIFYING", "CALIBRATING", "HARDENING"}
+                    ]
+                    for t in newly_ready:
+                        if t["task_id"] not in {x["task_id"] for x in revive_calib}:
+                            revive_calib.append(t)
+
+                if revive_calib and not self._target_reached():
+                    for t in revive_calib:
+                        if (memory_db.get_task(t["task_id"]) or {}).get("stage") == "SPARE":
+                            memory_db.update_task_fields(
+                                t["task_id"], stage="CALIBRATING", status="ACTIVE", reject_reason=""
+                            )
+                    with ThreadPoolExecutor(max_workers=c_calib, thread_name_prefix="spare-calib") as pool:
+                        futures = [
+                            pool.submit(
+                                self._calibrate_and_harden_candidate,
+                                t["task_id"],
+                                f"spare-calib-{(i % c_calib) + 1}",
+                            )
+                            for i, t in enumerate(revive_calib)
+                        ]
+                        for fut in as_completed(futures):
+                            fut.result()
+                            if self._target_reached():
+                                break
 
         # Finalize Batch Status
         ok, stop_reason = self._check_budget_or_stop()

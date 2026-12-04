@@ -2,7 +2,7 @@ import { createRequire } from "node:module";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { Router, type IRouter, type Request, type Response } from "express";
 
 const require = createRequire(import.meta.url);
@@ -19,7 +19,7 @@ const { DatabaseSync } = require("node:sqlite") as {
 
 const router: IRouter = Router();
 
-const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..");
+const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..", "..", "..");
 const ENV_PATH = path.resolve(process.env["FACTORY_ENV_PATH"] || path.join(REPO_ROOT, ".env"));
 const DB_PATH = path.resolve(
   process.env["FACTORY_DB_PATH"] || path.join(REPO_ROOT, "data", "factory.db"),
@@ -212,7 +212,10 @@ function getDb(): SqliteDb {
       symptom TEXT NOT NULL DEFAULT '',
       intervention_template TEXT NOT NULL DEFAULT '',
       times_triggered INTEGER NOT NULL DEFAULT 1,
-      success_count INTEGER NOT NULL DEFAULT 0
+      success_count INTEGER NOT NULL DEFAULT 0,
+      fail_count INTEGER NOT NULL DEFAULT 0,
+      weight_score REAL NOT NULL DEFAULT 1.0,
+      last_outcome_at TEXT NOT NULL DEFAULT ''
     );
 
     CREATE TABLE IF NOT EXISTS worker_jobs (
@@ -239,6 +242,22 @@ function getDb(): SqliteDb {
       created_at TEXT NOT NULL
     );
   `);
+
+  // Safe upgrades for DBs created before outcome-weighted memory columns existed.
+  const patternCols = db
+    .prepare(`PRAGMA table_info(learned_patterns)`)
+    .all()
+    .map((r) => String(r.name));
+  const ensurePatternCol = (name: string, ddl: string) => {
+    if (!patternCols.includes(name)) {
+      db.exec(`ALTER TABLE learned_patterns ADD COLUMN ${name} ${ddl}`);
+      patternCols.push(name);
+    }
+  };
+  ensurePatternCol("fail_count", "INTEGER NOT NULL DEFAULT 0");
+  ensurePatternCol("weight_score", "REAL NOT NULL DEFAULT 1.0");
+  ensurePatternCol("last_outcome_at", "TEXT NOT NULL DEFAULT ''");
+
   _db = db;
   return db;
 }
@@ -303,6 +322,37 @@ function envBool(key: string, fallback: boolean): boolean {
   return v === "1" || v === "true" || v === "yes" || v === "on";
 }
 
+function listApiKeys(): string[] {
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const k = raw.trim().replace(/^["']|["']$/g, "");
+    if (k && !k.includes("••••") && !seen.has(k)) {
+      seen.add(k);
+      keys.push(k);
+    }
+  };
+  const multi = envStr("OPENAI_API_KEYS", "");
+  if (multi) {
+    for (const part of multi.split(/[\s,;]+/)) push(part);
+  }
+  push(envStr("OPENAI_API_KEY", ""));
+  for (let i = 1; i <= 15; i++) {
+    push(envStr(`OPENAI_API_KEY_${i}`, ""));
+  }
+  return keys;
+}
+
+function apiKeyPoolSize(): number {
+  return Math.max(1, listApiKeys().length);
+}
+
+function apiKeyForSlot(slot: number): string {
+  const keys = listApiKeys();
+  if (!keys.length) return "";
+  return keys[(Math.max(1, slot) - 1) % keys.length];
+}
+
 function maskSecret(val: string): string {
   const c = val.trim();
   if (!c) return "";
@@ -311,24 +361,32 @@ function maskSecret(val: string): string {
 }
 
 function readSettings() {
-  const apiKey = envStr("OPENAI_API_KEY", "");
+  const keys = listApiKeys();
+  const keyCap = Math.max(1, Math.min(8, keys.length || 1));
+  const apiKey = keys[0] || "";
   return {
-    OPENAI_BASE_URL: envStr("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+    OPENAI_BASE_URL: envStr("OPENAI_BASE_URL", "https://token.sensenova.ai/v1"),
     has_openai_api_key: Boolean(apiKey),
     openai_api_key_masked: maskSecret(apiKey),
-    MODEL_PROFILE: envStr("MODEL_PROFILE", "gpt-4o-frontier"),
-    DESIGN_MODEL: envStr("DESIGN_MODEL", "gpt-4o"),
-    MAIN_MODEL: envStr("MAIN_MODEL", "gpt-4o"),
-    TEST_AGENT_MODEL: envStr("TEST_AGENT_MODEL", "gpt-4o"),
-    BLIND_SOLVER_MODELS: envStr("BLIND_SOLVER_MODELS", "gpt-4o,gpt-4o-mini,o3-mini,gpt-4.1,gpt-4o"),
-    PROXY_MODELS: envStr("PROXY_MODELS", "gpt-4o-mini,o3-mini"),
+    api_key_pool_size: keys.length,
+    api_key_pool_masked: keys.map((k) => maskSecret(k)),
+    MODEL_PROFILE: envStr("MODEL_PROFILE", "sensenova-6.8"),
+    DESIGN_MODEL: envStr("DESIGN_MODEL", "sensenova-6.8-flash"),
+    MAIN_MODEL: envStr("MAIN_MODEL", "sensenova-6.8-flash"),
+    TEST_AGENT_MODEL: envStr("TEST_AGENT_MODEL", "sensenova-6.8-flash"),
+    BLIND_SOLVER_MODELS: envStr(
+      "BLIND_SOLVER_MODELS",
+      "sensenova-6.8-flash,sensenova-6.8-flash-lite,sensenova-6.8-flash,sensenova-6.8-flash-lite,sensenova-6.8-flash",
+    ),
+    PROXY_MODELS: envStr("PROXY_MODELS", "sensenova-6.8-flash-lite"),
     TARGET_DOMAIN: envStr("TARGET_DOMAIN", "Mixed"),
     GENERATE_CANDIDATES: Math.max(1, envInt("GENERATE_CANDIDATES", 20)),
     TARGET_BATCH_SIZE: Math.max(1, envInt("TARGET_BATCH_SIZE", 3)),
     MAX_REVISIONS_PER_TASK: Math.max(1, envInt("MAX_REVISIONS_PER_TASK", 10)),
-    CONCURRENT_DESIGN_WORKERS: Math.max(1, envInt("CONCURRENT_DESIGN_WORKERS", 4)),
-    CONCURRENT_BUILDERS: Math.max(1, envInt("CONCURRENT_BUILDERS", 2)),
-    CALIBRATION_WORKERS: Math.max(1, envInt("CALIBRATION_WORKERS", 3)),
+    // Cap concurrency to key-pool size so each worker can own a distinct quota.
+    CONCURRENT_DESIGN_WORKERS: Math.max(1, Math.min(keyCap, envInt("CONCURRENT_DESIGN_WORKERS", keyCap))),
+    CONCURRENT_BUILDERS: Math.max(1, Math.min(keyCap, envInt("CONCURRENT_BUILDERS", keyCap))),
+    CALIBRATION_WORKERS: Math.max(1, Math.min(keyCap, envInt("CALIBRATION_WORKERS", keyCap))),
     PERFORMANCE_GRADERS: Math.max(1, envInt("PERFORMANCE_GRADERS", 1)),
     MAX_RUNTIME_HOURS: Math.max(0.1, envFloat("MAX_RUNTIME_HOURS", 24)),
     MAX_TOKEN_BUDGET: Math.max(10000, envInt("MAX_TOKEN_BUDGET", 5000000)),
@@ -383,6 +441,36 @@ function dirSizeBytes(dir: string): number {
   return total;
 }
 
+let _diskCacheBytes = 0;
+let _diskCacheAt = 0;
+function cachedDiskUsageBytes(): number {
+  const now = Date.now();
+  // Full scratch/tasks walks are expensive — don't block every status poll.
+  if (now - _diskCacheAt < 20_000 && _diskCacheBytes >= 0) {
+    return _diskCacheBytes;
+  }
+  _diskCacheAt = now;
+  _diskCacheBytes =
+    dirSizeBytes(path.dirname(DB_PATH)) +
+    dirSizeBytes(SCRATCH_ROOT) +
+    dirSizeBytes(TASKS_ROOT) +
+    dirSizeBytes(EXPORTS_ROOT);
+  return _diskCacheBytes;
+}
+
+function liveBatchElapsedSec(batch: Record<string, unknown> | null | undefined, workerActive: boolean): number {
+  if (!batch) return 0;
+  const stored = Number(batch.elapsed_sec || 0);
+  const status = String(batch.status || "").toUpperCase();
+  if (!workerActive || status !== "RUNNING") {
+    return stored;
+  }
+  const updatedMs = Date.parse(String(batch.updated_at || ""));
+  if (!Number.isFinite(updatedMs)) return stored;
+  // Drift from last DB write so Runtime keeps moving between funnel checkpoints.
+  return Math.max(0, Math.round((stored + Math.max(0, (Date.now() - updatedMs) / 1000)) * 10) / 10);
+}
+
 class NodeAutopilotController {
   active = false;
   mode = "IDLE";
@@ -393,6 +481,30 @@ class NodeAutopilotController {
   current_action = "Idle — configure batch parameters and click Start 24/7 Autopilot.";
   last_error = "";
   private aborted = false;
+  private continuous = true;
+  private loopRunning = false;
+  private pythonChild: ReturnType<typeof spawn> | null = null;
+  private pythonFunnelLock = false;
+
+  private killPythonFunnel(reason = "stopped") {
+    const child = this.pythonChild;
+    this.pythonChild = null;
+    if (!child || child.killed) return;
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+    // Windows fallback: force-kill if still alive shortly after.
+    setTimeout(() => {
+      try {
+        if (!child.killed) child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, 1500);
+    logActivity(`Python funnel ${reason}.`, { level: "WARN" });
+  }
 
   getStatus() {
     const db = getDb();
@@ -421,33 +533,141 @@ class NodeAutopilotController {
     };
   }
 
+  /** Close RUNNING/QUEUED worker rows so the UI cannot show ghost builders after pause/resume. */
+  private sweepStaleWorkerJobs(batchId = "", reason = "operator pause") {
+    const db = getDb();
+    const now = utcNow();
+    const suffix = ` [${reason}]`;
+    if (batchId) {
+      db.prepare(
+        `UPDATE worker_jobs
+         SET status = 'INTERRUPTED',
+             finished_at = ?,
+             detail = CASE WHEN detail LIKE ? THEN detail ELSE substr(detail || ?, 1, 400) END
+         WHERE batch_id = ? AND status IN ('RUNNING', 'QUEUED')`,
+      ).run(now, `%${reason}%`, suffix, batchId);
+    } else {
+      db.prepare(
+        `UPDATE worker_jobs
+         SET status = 'INTERRUPTED',
+             finished_at = ?,
+             detail = CASE WHEN detail LIKE ? THEN detail ELSE substr(detail || ?, 1, 400) END
+         WHERE status IN ('RUNNING', 'QUEUED')`,
+      ).run(now, `%${reason}%`, suffix);
+    }
+  }
+
   stop() {
     const wasActive = this.active;
+    const batchId = this.current_batch_id;
     this.aborted = true;
     this.active = false;
+    this.continuous = false;
+    this.loopRunning = false;
     this.mode = "IDLE";
     this.status_label = "STOPPED";
     this.current_action = "Paused by operator — batch state preserved in SQLite WAL.";
-    if (this.current_batch_id) {
+    // Critical: actually stop the Python funnel (pause used to leave it running = "frozen").
+    this.killPythonFunnel("killed by operator pause");
+    this.killOrphanFunnelProcesses();
+    this.pythonFunnelLock = false;
+    this.sweepStaleWorkerJobs(batchId, "operator pause");
+    if (batchId) {
       getDb()
         .prepare(`UPDATE batches SET status = 'PAUSED', stop_reason = ?, updated_at = ? WHERE batch_id = ?`)
-        .run("Paused by operator", utcNow(), this.current_batch_id);
+        .run("Paused by operator", utcNow(), batchId);
       if (wasActive) {
         logActivity("Autopilot paused by operator.", {
-          batchId: this.current_batch_id,
+          batchId,
           level: "WARN",
         });
       }
     }
+    this.current_task_id = "";
     return this.getStatus();
   }
 
+  /** Stop funnel and hard-delete every candidate so the ALL board is empty. */
+  reset() {
+    this.aborted = true;
+    this.active = false;
+    this.continuous = false;
+    this.loopRunning = false;
+    this.mode = "IDLE";
+    this.status_label = "IDLE";
+    this.killPythonFunnel("killed by operator reset");
+    this.killOrphanFunnelProcesses();
+    this.pythonFunnelLock = false;
+
+    const db = getDb();
+    const now = utcNow();
+    const latest =
+      (this.current_batch_id &&
+        db.prepare(`SELECT batch_id FROM batches WHERE batch_id = ?`).get(this.current_batch_id)) ||
+      db.prepare(`SELECT batch_id FROM batches ORDER BY started_at DESC, updated_at DESC LIMIT 1`).get();
+    const batchId = latest ? String(latest.batch_id) : "";
+
+    // Wipe ALL candidates across every batch — ALL filter must go empty.
+    const removed = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM tasks`).get()?.cnt || 0);
+    // node:sqlite DatabaseSync has no .transaction(); use a manual BEGIN/COMMIT.
+    db.exec("BEGIN");
+    try {
+      db.exec(`
+        DELETE FROM solver_runs;
+        DELETE FROM diagnostics;
+        DELETE FROM interventions;
+        DELETE FROM task_artifacts;
+        DELETE FROM worker_jobs;
+        DELETE FROM activity_logs;
+        DELETE FROM tasks;
+      `);
+      db.prepare(
+        `UPDATE batches SET status = 'RESET', stop_reason = ?, updated_at = ? WHERE IFNULL(status, '') IN ('RUNNING', 'PAUSED', 'RECOVERING', '')`,
+      ).run(`Reset by operator — removed ${removed} candidate(s).`, now);
+      if (batchId) {
+        db.prepare(
+          `UPDATE batches SET status = 'RESET', stop_reason = ?, updated_at = ? WHERE batch_id = ?`,
+        ).run(`Reset by operator — removed ${removed} candidate(s). Board cleared.`, now, batchId);
+      }
+      db.exec("COMMIT");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK");
+      } catch {
+        // ignore
+      }
+      throw err;
+    }
+
+    logActivity(`Operator reset: wiped ${removed} candidate(s); board cleared.`, {
+      batchId: batchId || undefined,
+      level: "WARN",
+    });
+
+    this.current_batch_id = "";
+    this.current_task_id = "";
+    this.current_step = 0;
+    this.last_error = "";
+    this.current_action =
+      removed > 0
+        ? `Reset complete — removed ${removed} candidate(s). Board empty. Click Start for a fresh batch.`
+        : "Reset complete — board already empty. Click Start for a fresh batch.";
+
+    return {
+      status: this.getStatus(),
+      batch_id: batchId,
+      removed,
+      kept_qualified: 0,
+      tasks_remaining: Number(db.prepare(`SELECT COUNT(*) AS cnt FROM tasks`).get()?.cnt || 0),
+    };
+  }
+
   async start(body: Record<string, unknown>, opts: { singleTask?: boolean; resumeBatchId?: string } = {}) {
-    const apiKey = envStr("OPENAI_API_KEY", "");
+    const apiKey = listApiKeys()[0] || "";
     if (!apiKey) {
       return {
         errorStatus: 400,
-        detail: "Configure OPENAI_API_KEY in Models & Env Settings before starting Autopilot.",
+        detail: "Configure OPENAI_API_KEY or OPENAI_API_KEYS in Models & Env Settings before starting Autopilot.",
       };
     }
     if (this.active) {
@@ -521,9 +741,10 @@ class NodeAutopilotController {
         opts.singleTask ? 1 : s.GENERATE_CANDIDATES,
         opts.singleTask ? 1 : s.TARGET_BATCH_SIZE,
         s.MAX_REVISIONS_PER_TASK,
-        opts.singleTask ? 1 : s.CONCURRENT_DESIGN_WORKERS,
-        opts.singleTask ? 1 : s.CONCURRENT_BUILDERS,
-        opts.singleTask ? 1 : s.CALIBRATION_WORKERS,
+        // Keep full key utilization even on single-task — factory stations stay hot.
+        s.CONCURRENT_DESIGN_WORKERS,
+        s.CONCURRENT_BUILDERS,
+        s.CALIBRATION_WORKERS,
         s.PERFORMANCE_GRADERS,
         Math.round(s.MAX_RUNTIME_HOURS * 3600),
         s.MAX_TOKEN_BUDGET,
@@ -546,8 +767,13 @@ class NodeAutopilotController {
       return { errorStatus: 500, detail: "Failed to initialize batch record." };
     }
 
+    // If a previous pause left ghost jobs, clear them before the new loop starts.
+    this.killOrphanFunnelProcesses();
+    this.sweepStaleWorkerJobs(String(batch.batch_id), "start/resume sweep");
+
     this.aborted = false;
     this.active = true;
+    this.continuous = !opts.singleTask;
     this.mode = opts.singleTask ? "SINGLE" : "FUNNEL_BATCH";
     this.current_batch_id = String(batch.batch_id);
     this.status_label = `RUNNING (${batch.batch_name})`;
@@ -555,11 +781,204 @@ class NodeAutopilotController {
     this.last_error = "";
     this.current_action = `Running batch ${batch.batch_name} (${batch.generate_candidates} candidates -> target ${batch.target_qualified} qualified)...`;
 
-    void this.executeBatch(batch);
+    void this.runContinuousAutopilot(batch, { singleTask: Boolean(opts.singleTask) });
     return { status: this.getStatus() };
   }
 
-  private async callLlmDesign(batchId: string, taskId: string, domain: string): Promise<{
+  private createBatchFromSettings(body: Record<string, unknown> = {}): Record<string, unknown> {
+    const s = readSettings();
+    const db = getDb();
+    const now = utcNow();
+    const batchId = `batch_${crypto.randomBytes(4).toString("hex")}`;
+    const batchName =
+      (typeof body.batch_name === "string" && body.batch_name.trim()) ||
+      `Batch-${new Date().toISOString().slice(5, 16).replace(/[:T]/g, "")}`;
+    db.prepare(
+      `INSERT INTO batches (
+        batch_id, batch_name, domain, generate_candidates, target_qualified,
+        max_revisions, concurrent_design, concurrent_builders, calibration_workers,
+        perf_graders, max_runtime_sec, max_token_budget, max_cost_usd,
+        repository_name, model_profile, blind_models_csv, proxy_models_csv,
+        auto_package, auto_zip, auto_git_push, custom_grade_cmd,
+        tokens_used, prompt_tokens, completion_tokens, estimated_cost_usd,
+        status, stop_reason, elapsed_sec, started_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0.0, 'RUNNING', '', 0.0, ?, ?)`,
+    ).run(
+      batchId,
+      batchName,
+      s.TARGET_DOMAIN,
+      s.GENERATE_CANDIDATES,
+      s.TARGET_BATCH_SIZE,
+      s.MAX_REVISIONS_PER_TASK,
+      s.CONCURRENT_DESIGN_WORKERS,
+      s.CONCURRENT_BUILDERS,
+      s.CALIBRATION_WORKERS,
+      s.PERFORMANCE_GRADERS,
+      Math.round(s.MAX_RUNTIME_HOURS * 3600),
+      s.MAX_TOKEN_BUDGET,
+      s.MAX_COST_USD,
+      s.REPOSITORY_NAME,
+      s.MODEL_PROFILE,
+      s.BLIND_SOLVER_MODELS,
+      s.PROXY_MODELS,
+      s.AUTO_PACKAGE ? 1 : 0,
+      s.AUTO_ZIP ? 1 : 0,
+      s.AUTO_GIT_PUSH ? 1 : 0,
+      s.CUSTOM_GRADE_CMD,
+      now,
+      now,
+    );
+    const batch = db.prepare(`SELECT * FROM batches WHERE batch_id = ?`).get(batchId);
+    if (!batch) {
+      throw new Error("Failed to create continuous-batch record");
+    }
+    return batch;
+  }
+
+  private async runContinuousAutopilot(
+    initialBatch: Record<string, unknown>,
+    opts: { singleTask?: boolean } = {},
+  ) {
+    if (this.loopRunning) return;
+    this.loopRunning = true;
+    let batch = initialBatch;
+    let consecutiveFailures = 0;
+
+    try {
+      while (!this.aborted) {
+        this.active = true;
+        this.mode = opts.singleTask ? "SINGLE" : "FUNNEL_BATCH";
+        this.current_batch_id = String(batch.batch_id);
+        this.status_label = `RUNNING (${batch.batch_name})`;
+        this.current_step = 1;
+        this.current_action = `Autonomous run: ${batch.batch_name} (${batch.generate_candidates} -> ${batch.target_qualified})`;
+        logActivity(`Continuous autopilot engaged for ${batch.batch_name}`, {
+          batchId: String(batch.batch_id),
+          level: "INFO",
+        });
+
+        try {
+          await this.executeBatch(batch);
+          consecutiveFailures = 0;
+          this.last_error = "";
+        } catch (err) {
+          consecutiveFailures += 1;
+          const msg = err instanceof Error ? err.message : String(err);
+          this.last_error = msg;
+          const batchId = String(batch.batch_id);
+          getDb()
+            .prepare(`UPDATE batches SET status = 'PAUSED', stop_reason = ?, updated_at = ? WHERE batch_id = ?`)
+            .run(`Auto-retry pending: ${msg}`.slice(0, 500), utcNow(), batchId);
+          logActivity(`Funnel failure #${consecutiveFailures}: ${msg}`, {
+            batchId,
+            step: 4,
+            level: "ERROR",
+          });
+
+          if (this.aborted) break;
+
+          // Resume the same batch a few times before rolling to a fresh batch.
+          const backoffMs = Math.min(120_000, 5_000 * 2 ** Math.min(consecutiveFailures - 1, 4));
+          this.current_action = `Recovering in ${Math.round(backoffMs / 1000)}s (failure ${consecutiveFailures})...`;
+          this.status_label = "RECOVERING";
+          await this.sleep(backoffMs);
+
+          if (this.aborted) break;
+
+          if (consecutiveFailures < 5) {
+            getDb()
+              .prepare(`UPDATE batches SET status = 'RUNNING', stop_reason = '', updated_at = ? WHERE batch_id = ?`)
+              .run(utcNow(), batchId);
+            batch = getDb().prepare(`SELECT * FROM batches WHERE batch_id = ?`).get(batchId) || batch;
+            continue;
+          }
+
+          logActivity("Too many consecutive failures — starting a fresh continuous batch", {
+            batchId,
+            level: "WARN",
+          });
+          consecutiveFailures = 0;
+          if (opts.singleTask) break;
+          batch = this.createBatchFromSettings();
+          continue;
+        }
+
+        if (opts.singleTask || this.aborted || !this.continuous) break;
+
+        // Batch finished (qualified or not) — keep mining with a new batch.
+        const finishedId = String(batch.batch_id);
+        const fresh = getDb().prepare(`SELECT * FROM batches WHERE batch_id = ?`).get(finishedId);
+        logActivity(
+          `Batch complete (${fresh?.status || "DONE"}). Spawning next autonomous batch...`,
+          { batchId: finishedId, level: "SUCCESS" },
+        );
+        this.current_action = "Starting next autonomous batch...";
+        await this.sleep(2500);
+        if (this.aborted) break;
+        batch = this.createBatchFromSettings();
+      }
+    } finally {
+      this.loopRunning = false;
+      this.active = false;
+      this.mode = "IDLE";
+      if (this.aborted) {
+        this.status_label = "STOPPED";
+        this.current_action = "Paused by operator — batch state preserved in SQLite WAL.";
+      } else if (opts.singleTask) {
+        this.status_label = "COMPLETED";
+        this.current_action = "Single-task run finished.";
+      } else {
+        this.status_label = "IDLE";
+        this.current_action = this.last_error
+          ? `Autopilot idle after error: ${this.last_error}`
+          : "Autopilot idle.";
+      }
+    }
+  }
+
+  private sleep(ms: number) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  private commandExists(bin: string): boolean {
+    try {
+      if (process.platform === "win32") {
+        execFileSync("where.exe", [bin], { stdio: "ignore" });
+      } else {
+        execFileSync("which", [bin], { stdio: "ignore" });
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private parseModelJson(raw: string): Record<string, unknown> {
+    let cleaned = raw.trim().replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "");
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+      cleaned = cleaned.slice(firstBrace, lastBrace + 1);
+    }
+    cleaned = cleaned
+      .replace(/,\s*([}\]])/g, "$1")
+      .replace(/[\u0000-\u0019]+/g, " ")
+      .replace(/\n/g, " ");
+    try {
+      return JSON.parse(cleaned) as Record<string, unknown>;
+    } catch {
+      // Truncate to last complete object-ish fragment and retry once more.
+      const repaired = cleaned.replace(/,\s*$/, "").replace(/("[^"]*")\s*:[^,}\]]*$/, "$1: null");
+      return JSON.parse(repaired) as Record<string, unknown>;
+    }
+  }
+
+  private async callLlmDesign(
+    batchId: string,
+    taskId: string,
+    domain: string,
+    workerSlot = 1,
+  ): Promise<{
     task_name: string;
     domain: string;
     concept_summary: string;
@@ -569,79 +988,268 @@ class NodeAutopilotController {
     tokens: number;
     cost: number;
   }> {
-    const baseUrl = envStr("OPENAI_BASE_URL", "https://api.openai.com/v1").replace(/\/+$/, "");
-    const apiKey = envStr("OPENAI_API_KEY", "");
-    const model = envStr("DESIGN_MODEL", "gpt-4o");
+    const baseUrl = envStr("OPENAI_BASE_URL", "https://token.sensenova.ai/v1").replace(/\/+$/, "");
+    const keys = listApiKeys();
+    const model = envStr("DESIGN_MODEL", "sensenova-6.8-flash");
+    const maxAttempts = 5;
+    let lastError: Error | null = null;
+    let totalPrompt = 0;
+    let totalComp = 0;
+    let keyIdx = (Math.max(1, workerSlot) - 1) % Math.max(1, keys.length);
 
-    const resp = await fetch(`${baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`,
-      },
-      body: JSON.stringify({
-        model,
-        temperature: 0.4,
-        messages: [
-          {
-            role: "system",
-            content:
-              "You are a Benchmark Concept Architect & Reviewer. Propose 3 distinct Python engineering benchmark task concepts " +
-              "with exact arithmetic, branching rollback, non-recursive execution (<256 MiB), and <100 changed-line repair target, " +
-              "then select the strongest. Return ONLY JSON: {\"selected\": {\"task_name\": \"slug\", \"domain\": \"...\", " +
-              "\"concept_summary\": \"...\", \"design_novelty\": 0.85, \"difficulty_clusters\": [\"...\", \"...\", \"...\", \"...\"]}, \"ranked\": [...]}",
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const apiKey = keys[keyIdx % keys.length] || "";
+        if (!apiKey) throw new Error("No API keys configured in OPENAI_API_KEYS / OPENAI_API_KEY");
+        const resp = await fetch(`${baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
           },
-          {
-            role: "user",
-            content: `Target Domain: ${domain}. Generate 3 concepts and select the hardest.`,
-          },
-        ],
-      }),
-    });
-    if (!resp.ok) {
-      const text = await resp.text();
-      throw new Error(`LLM API error (${resp.status}): ${text.slice(0, 200)}`);
+          body: JSON.stringify({
+            model,
+            temperature: attempt === 1 ? 0.4 : 0.2,
+            messages: [
+              {
+                role: "system",
+                content:
+                  "You are a Benchmark Concept Architect & Reviewer. Propose 3 distinct Python engineering benchmark task concepts " +
+                  "with exact arithmetic, branching rollback, non-recursive execution (<256 MiB), and <100 changed-line repair target, " +
+                  "then select the strongest. Return ONLY compact valid JSON (no markdown): " +
+                  "{\"selected\": {\"task_name\": \"slug\", \"domain\": \"...\", \"concept_summary\": \"...\", " +
+                  "\"design_novelty\": 0.85, \"difficulty_clusters\": [\"a\", \"b\", \"c\", \"d\"]}, \"ranked\": []}",
+              },
+              {
+                role: "user",
+                content:
+                  `Target Domain: ${domain}. Generate 3 concepts and select the hardest. ` +
+                  (attempt > 1
+                    ? "Previous response was invalid JSON or rate-limited — reply with a shorter valid JSON object only."
+                    : ""),
+              },
+            ],
+          }),
+        });
+
+        if (!resp.ok) {
+          const text = await resp.text();
+          if (resp.status === 429 || /rpm exhausted|quota_exceeded/i.test(text)) {
+            // Rotate to next key (separate quota) before backing off.
+            keyIdx = (keyIdx + 1) % Math.max(1, keys.length);
+            const waitMs =
+              keys.length > 1
+                ? Math.min(8_000, 800 * attempt)
+                : Math.min(60_000, 2_000 * 2 ** (attempt - 1));
+            logActivity(
+              `Design rate-limited on key#${keyIdx || keys.length} (attempt ${attempt}/${maxAttempts}), rotating + wait ${waitMs}ms`,
+              {
+                batchId,
+                taskId,
+                level: "WARN",
+              },
+            );
+            await this.sleep(waitMs);
+            lastError = new Error(`LLM API error (${resp.status}): ${text.slice(0, 200)}`);
+            continue;
+          }
+          if (resp.status === 400 && /Inappropriate|security/i.test(text) && attempt < maxAttempts) {
+            await this.sleep(1000 * attempt);
+            lastError = new Error(`LLM API error (${resp.status}): ${text.slice(0, 200)}`);
+            continue;
+          }
+          throw new Error(`LLM API error (${resp.status}): ${text.slice(0, 200)}`);
+        }
+
+        const jsonResp = (await resp.json()) as {
+          choices?: Array<{ message?: { content?: string } }>;
+          usage?: { prompt_tokens?: number; completion_tokens?: number };
+        };
+        const promptT = Number(jsonResp.usage?.prompt_tokens || 0);
+        const compT = Number(jsonResp.usage?.completion_tokens || 0);
+        totalPrompt += promptT;
+        totalComp += compT;
+
+        const raw = (jsonResp.choices?.[0]?.message?.content || "{}").trim();
+        let parsed: Record<string, unknown>;
+        try {
+          parsed = this.parseModelJson(raw);
+        } catch (parseErr) {
+          lastError = parseErr instanceof Error ? parseErr : new Error(String(parseErr));
+          await this.sleep(800 * attempt);
+          continue;
+        }
+
+        const totalT = totalPrompt + totalComp;
+        const cost = Number(((totalPrompt * 2.5 + totalComp * 10.0) / 1_000_000).toFixed(6));
+        const db = getDb();
+        db.prepare(
+          `UPDATE batches SET tokens_used = tokens_used + ?, prompt_tokens = prompt_tokens + ?, completion_tokens = completion_tokens + ?, estimated_cost_usd = ROUND(estimated_cost_usd + ?, 6), updated_at = ? WHERE batch_id = ?`,
+        ).run(totalT, totalPrompt, totalComp, cost, utcNow(), batchId);
+
+        const sel = (parsed.selected || parsed) as Record<string, unknown>;
+        const slugBase = String(sel.task_name || `task-${taskId.slice(-6)}`)
+          .toLowerCase()
+          .replace(/[^a-z0-9_-]+/g, "-")
+          .replace(/^-+|-+$/g, "")
+          .slice(0, 40);
+        return {
+          task_name: `${slugBase || "benchmark-engine"}-${taskId.slice(-4)}`,
+          domain: String(sel.domain || (domain === "Mixed" ? "Systems" : domain)),
+          concept_summary: String(sel.concept_summary || ""),
+          design_novelty: Math.max(0.1, Math.min(1.0, Number(sel.design_novelty || 0.82))),
+          difficulty_clusters: Array.isArray(sel.difficulty_clusters)
+            ? sel.difficulty_clusters.map(String)
+            : [
+                "Exact rational serialization",
+                "Atomic branching rollback",
+                "Sparse state normalization",
+                "Non-recursive 256 MiB memory efficiency",
+              ],
+          concepts_considered: Array.isArray(parsed.ranked)
+            ? (parsed.ranked as Array<Record<string, unknown>>)
+            : [],
+          tokens: totalT,
+          cost,
+        };
+      } catch (err) {
+        lastError = err instanceof Error ? err : new Error(String(err));
+        if (attempt < maxAttempts) {
+          await this.sleep(1000 * attempt);
+          continue;
+        }
+      }
     }
-    const jsonResp = (await resp.json()) as {
-      choices?: Array<{ message?: { content?: string } }>;
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    const promptT = Number(jsonResp.usage?.prompt_tokens || 0);
-    const compT = Number(jsonResp.usage?.completion_tokens || 0);
-    const totalT = promptT + compT;
-    const cost = Number(((promptT * 2.5 + compT * 10.0) / 1_000_000).toFixed(6));
 
-    const db = getDb();
-    db.prepare(
-      `UPDATE batches SET tokens_used = tokens_used + ?, prompt_tokens = prompt_tokens + ?, completion_tokens = completion_tokens + ?, estimated_cost_usd = ROUND(estimated_cost_usd + ?, 6), updated_at = ? WHERE batch_id = ?`,
-    ).run(totalT, promptT, compT, cost, utcNow(), batchId);
+    throw lastError || new Error("LLM design failed after retries");
+  }
 
-    const raw = (jsonResp.choices?.[0]?.message?.content || "{}").trim();
-    const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "");
-    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-    const sel = (parsed.selected || parsed) as Record<string, unknown>;
-    const slugBase = String(sel.task_name || `task-${taskId.slice(-6)}`)
-      .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "-")
-      .replace(/^-+|-+$/g, "")
-      .slice(0, 40);
-    return {
-      task_name: `${slugBase || "benchmark-engine"}-${taskId.slice(-4)}`,
-      domain: String(sel.domain || (domain === "Mixed" ? "Systems" : domain)),
-      concept_summary: String(sel.concept_summary || ""),
-      design_novelty: Math.max(0.1, Math.min(1.0, Number(sel.design_novelty || 0.82))),
-      difficulty_clusters: Array.isArray(sel.difficulty_clusters)
-        ? sel.difficulty_clusters.map(String)
-        : [
-            "Exact rational serialization",
-            "Atomic branching rollback",
-            "Sparse state normalization",
-            "Non-recursive 256 MiB memory efficiency",
+  private killOrphanFunnelProcesses() {
+    // Windows can leave orphaned `python -c BatchFunnelEngine` processes after pause/retry.
+    try {
+      if (process.platform === "win32") {
+        execFileSync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"name='python.exe'\" | " +
+              "Where-Object { $_.CommandLine -match 'BatchFunnelEngine|run_funnel_batch' } | " +
+              "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }",
           ],
-      concepts_considered: Array.isArray(parsed.ranked) ? (parsed.ranked as Array<Record<string, unknown>>) : [],
-      tokens: totalT,
-      cost,
+          { stdio: "ignore", timeout: 8000 },
+        );
+      }
+    } catch {
+      // best-effort
+    }
+  }
+
+  private async runPythonFunnel(batchId: string): Promise<void> {
+    if (this.pythonFunnelLock || this.pythonChild) {
+      throw new Error("Python funnel already running — refusing duplicate spawn");
+    }
+    // Belt-and-suspenders: never leave prior pause ghosts or orphan pythons around.
+    this.killOrphanFunnelProcesses();
+    this.sweepStaleWorkerJobs(batchId, "funnel spawn sweep");
+    const pythonCandidates = [
+      path.join(REPO_ROOT, ".venv", "Scripts", "python.exe"),
+      path.join(REPO_ROOT, ".venv", "bin", "python"),
+      process.platform === "win32" ? "python" : "python3",
+    ];
+    const pythonBin = pythonCandidates.find((p) => {
+      try {
+        if (p === "python" || p === "python3") return this.commandExists(p);
+        return fs.existsSync(p);
+      } catch {
+        return false;
+      }
+    });
+    if (!pythonBin) {
+      throw new Error("Python runtime not found for build/calibration funnel");
+    }
+
+    const fileEnv = parseDotEnv();
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...fileEnv,
+      FACTORY_DB_PATH: DB_PATH,
+      FACTORY_ENV_PATH: ENV_PATH,
+      PYTHONUTF8: "1",
+      PYTHONUNBUFFERED: "1",
+      BUILD_RACE_WIDTH: fileEnv.BUILD_RACE_WIDTH || process.env.BUILD_RACE_WIDTH || "1",
+      BUILD_TEAM_MODE: fileEnv.BUILD_TEAM_MODE || process.env.BUILD_TEAM_MODE || "parallel",
+      SPEC_RACE_WIDTH: fileEnv.SPEC_RACE_WIDTH || process.env.SPEC_RACE_WIDTH || "1",
+      BUILD_SPEED_PROFILE: fileEnv.BUILD_SPEED_PROFILE || process.env.BUILD_SPEED_PROFILE || "throughput",
     };
+
+    const script = `
+import os, sys
+sys.path.insert(0, ${JSON.stringify(REPO_ROOT)})
+os.chdir(${JSON.stringify(REPO_ROOT)})
+from dotenv import load_dotenv
+load_dotenv(os.environ.get("FACTORY_ENV_PATH", ".env"), override=False)
+import memory_db
+memory_db.init_db()
+from orchestrator import BatchFunnelEngine
+batch = memory_db.get_batch(${JSON.stringify(batchId)})
+if not batch:
+    raise SystemExit("batch not found: " + ${JSON.stringify(batchId)})
+memory_db.update_batch(${JSON.stringify(batchId)}, status="RUNNING", stop_reason="")
+def _still_running():
+    b = memory_db.get_batch(${JSON.stringify(batchId)}) or {}
+    return str(b.get("status") or "").upper() not in {"PAUSED", "STOPPED", "RESET", "COMPLETED"}
+# Drop any RUNNING job leftovers from a prior pause before work starts.
+memory_db.interrupt_running_worker_jobs(batch_id=${JSON.stringify(batchId)}, reason="funnel spawn sweep")
+engine = BatchFunnelEngine(
+    batch=batch,
+    should_continue=_still_running,
+    progress_cb=lambda task_id, step, stage, action: print(f"[{stage} {step}] {action}", flush=True),
+)
+try:
+    engine.run_funnel_batch(resume=True)
+    print("PYTHON_FUNNEL_DONE", flush=True)
+except Exception as exc:
+    memory_db.update_batch(${JSON.stringify(batchId)}, status="PAUSED", stop_reason=("Transient funnel error: " + str(exc))[:500])
+    print("PYTHON_FUNNEL_ERROR", str(exc), flush=True)
+    raise
+`;
+
+    this.pythonFunnelLock = true;
+    await new Promise<void>((resolve, reject) => {
+      const child = spawn(pythonBin, ["-c", script], {
+        cwd: REPO_ROOT,
+        env: childEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      this.pythonChild = child;
+      let stderr = "";
+      child.stdout?.on("data", (buf: Buffer) => {
+        const line = buf.toString("utf8").trim();
+        if (line) {
+          this.current_action = line.slice(0, 220);
+          logActivity(line.slice(0, 300), { batchId, level: "INFO" });
+        }
+      });
+      child.stderr?.on("data", (buf: Buffer) => {
+        stderr += buf.toString("utf8");
+      });
+      child.on("error", (err) => {
+        this.pythonChild = null;
+        this.pythonFunnelLock = false;
+        reject(err);
+      });
+      child.on("close", (code) => {
+        this.pythonChild = null;
+        this.pythonFunnelLock = false;
+        if (this.aborted) {
+          resolve();
+          return;
+        }
+        if (code === 0) resolve();
+        else reject(new Error(`Python funnel exited ${code}: ${stderr.slice(-500)}`));
+      });
+    });
   }
 
   private async executeBatch(batch: Record<string, unknown>) {
@@ -657,132 +1265,170 @@ class NodeAutopilotController {
     );
 
     try {
-      const existing = db.prepare(`SELECT COUNT(*) AS cnt FROM tasks WHERE batch_id = ?`).get(batchId);
-      const needed = Math.max(0, genTotal - Number(existing?.cnt || 0));
-
-      let nextIdx = 0;
-      const runDesignWorker = async (slot: number) => {
-        while (!this.aborted && nextIdx < needed) {
-          const myIdx = nextIdx++;
-          if (myIdx >= needed) break;
-          const taskId = `task_${crypto.randomBytes(5).toString("hex")}`;
-          const jobId = `job_${crypto.randomBytes(5).toString("hex")}`;
-          this.current_task_id = taskId;
-          this.current_step = 1;
-          this.current_action = `[Design-${slot}] Generating & ranking concepts (${myIdx + 1}/${needed})...`;
-
-          db.prepare(
-            `INSERT INTO worker_jobs (job_id, batch_id, task_id, worker_pool, worker_slot, role, step, status, detail, started_at, finished_at) VALUES (?, ?, ?, 'design', ?, 'Concept Architect & Ranker', 1, 'RUNNING', ?, ?, '')`,
-          ).run(jobId, batchId, taskId, `design-${slot}`, "Calling LLM design agents...", utcNow());
-
-          try {
-            const concept = await this.callLlmDesign(batchId, taskId, String(batch.domain || "Mixed"));
-            const score = Number((concept.design_novelty * 25 + Math.min(5, concept.difficulty_clusters.length) * 5).toFixed(2));
-            const breakdown = {
-              design_novelty: concept.design_novelty,
-              independent_clusters: concept.difficulty_clusters.length,
-              oracle_status: "PENDING",
-              nop_status: "PENDING",
-              mutation_coverage: "0/0",
-              ref_runtime_margin: 1,
-              prelim_solve_rate: 0,
-              critic_solve_rate: 0,
-              best_check_fraction: 0,
-              failure_family_diversity: 0,
-              patch_convergence: 0,
-              red_team_recall: 0,
-              ambiguity_failures: 0,
-              package_quality: 0,
-            };
-
+      // Keep design until candidate quota is filled or aborted (with retries for transient LLM failures).
+      let guard = 0;
+      while (!this.aborted && guard < 40) {
+        const have = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM tasks WHERE batch_id = ?`).get(batchId)?.cnt || 0);
+        const stillNeeded = Math.max(0, genTotal - have);
+        if (stillNeeded <= 0) break;
+        const waveNeeded = stillNeeded;
+        const waveConcurrency = Math.min(apiKeyPoolSize(), concurrency, waveNeeded);
+        // Rebind needed for this wave via a local counter in workers:
+        let waveIdx = 0;
+        const runWaveWorker = async (slot: number) => {
+          await this.sleep((slot - 1) * 1500);
+          while (!this.aborted) {
+            const myIdx = waveIdx++;
+            if (myIdx >= waveNeeded) break;
+            // Delegate to one design attempt using existing worker body by temporarily setting nextIdx/needed semantics:
+            const taskId = `task_${crypto.randomBytes(5).toString("hex")}`;
+            const jobId = `job_${crypto.randomBytes(5).toString("hex")}`;
+            this.current_task_id = taskId;
+            this.current_step = 1;
+            this.current_action = `[Design-${slot}] Filling candidates (${have + myIdx + 1}/${genTotal})...`;
             db.prepare(
-              `INSERT INTO tasks (task_id, batch_id, task_name, domain, concept_summary, concepts_considered_json, difficulty_clusters_json, version, max_revisions, current_step, stage, ranking_score, ranking_breakdown_json, design_novelty, tokens_used, estimated_cost_usd, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 3, 'DESIGNING', ?, ?, ?, ?, ?, ?)`,
-            ).run(
-              taskId,
-              batchId,
-              concept.task_name,
-              concept.domain,
-              concept.concept_summary,
-              JSON.stringify(concept.concepts_considered),
-              JSON.stringify(concept.difficulty_clusters),
-              Number(batch.max_revisions || 10),
-              score,
-              JSON.stringify(breakdown),
-              concept.design_novelty,
-              concept.tokens,
-              concept.cost,
+              `INSERT INTO worker_jobs (job_id, batch_id, task_id, worker_pool, worker_slot, role, step, status, detail, started_at, finished_at) VALUES (?, ?, ?, 'design', ?, 'Concept Architect & Ranker', 1, 'RUNNING', ?, ?, '')`,
+            ).run(jobId, batchId, taskId, `design-${slot}`, "Calling LLM design agents...", utcNow());
+            try {
+              const concept = await this.callLlmDesign(
+                batchId,
+                taskId,
+                String(batch.domain || "Mixed"),
+                slot,
+              );
+              const score = Number(
+                (concept.design_novelty * 25 + Math.min(5, concept.difficulty_clusters.length) * 5).toFixed(2),
+              );
+              const breakdown = {
+                design_novelty: concept.design_novelty,
+                independent_clusters: concept.difficulty_clusters.length,
+                oracle_status: "PENDING",
+                nop_status: "PENDING",
+                mutation_coverage: "0/0",
+                ref_runtime_margin: 1,
+                prelim_solve_rate: 0,
+                critic_solve_rate: 0,
+                best_check_fraction: 0,
+                failure_family_diversity: 0,
+                patch_convergence: 0,
+                red_team_recall: 0,
+                ambiguity_failures: 0,
+                package_quality: 0,
+              };
+              db.prepare(
+                `INSERT INTO tasks (task_id, batch_id, task_name, domain, concept_summary, concepts_considered_json, difficulty_clusters_json, version, max_revisions, current_step, stage, ranking_score, ranking_breakdown_json, design_novelty, tokens_used, estimated_cost_usd, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 3, 'DESIGNING', ?, ?, ?, ?, ?, ?)`,
+              ).run(
+                taskId,
+                batchId,
+                concept.task_name,
+                concept.domain,
+                concept.concept_summary,
+                JSON.stringify(concept.concepts_considered),
+                JSON.stringify(concept.difficulty_clusters),
+                Number(batch.max_revisions || 10),
+                score,
+                JSON.stringify(breakdown),
+                concept.design_novelty,
+                concept.tokens,
+                concept.cost,
+                utcNow(),
+              );
+              db.prepare(`INSERT INTO task_artifacts (task_id) VALUES (?)`).run(taskId);
+              db.prepare(
+                `UPDATE worker_jobs SET step = 3, status = 'DONE', detail = ?, finished_at = ? WHERE job_id = ?`,
+              ).run(`Selected ${concept.task_name} (score=${score})`, utcNow(), jobId);
+              logActivity(`Design selected ${concept.task_name} [${concept.domain}] (score=${score})`, {
+                batchId,
+                taskId,
+                step: 3,
+                level: "SUCCESS",
+              });
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              db.prepare(
+                `UPDATE worker_jobs SET status = 'FAILED', detail = ?, finished_at = ? WHERE job_id = ?`,
+              ).run(msg.slice(0, 300), utcNow(), jobId);
+              logActivity(`Design worker error: ${msg}`, { batchId, taskId, step: 1, level: "ERROR" });
+            }
+            const elapsed = Number(((Date.now() - startedMs) / 1000).toFixed(1));
+            db.prepare(`UPDATE batches SET elapsed_sec = ?, updated_at = ? WHERE batch_id = ?`).run(
+              elapsed,
               utcNow(),
-            );
-            db.prepare(`INSERT INTO task_artifacts (task_id) VALUES (?)`).run(taskId);
-            db.prepare(
-              `UPDATE worker_jobs SET step = 3, status = 'DONE', detail = ?, finished_at = ? WHERE job_id = ?`,
-            ).run(`Selected ${concept.task_name} (score=${score})`, utcNow(), jobId);
-            logActivity(`Design selected ${concept.task_name} [${concept.domain}] (score=${score})`, {
               batchId,
-              taskId,
-              step: 3,
-              level: "SUCCESS",
-            });
-          } catch (err) {
-            const msg = err instanceof Error ? err.message : String(err);
-            db.prepare(
-              `UPDATE worker_jobs SET status = 'FAILED', detail = ?, finished_at = ? WHERE job_id = ?`,
-            ).run(msg.slice(0, 300), utcNow(), jobId);
-            logActivity(`Design worker error: ${msg}`, { batchId, taskId, step: 1, level: "ERROR" });
+            );
+            // Multi-key pool: keep waves tight; only brief pacing between designs.
+            await this.sleep(apiKeyPoolSize() > 1 ? 250 : 1200);
           }
+        };
+        await Promise.all(Array.from({ length: waveConcurrency }, (_, idx) => runWaveWorker(idx + 1)));
+        guard += 1;
+        const after = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM tasks WHERE batch_id = ?`).get(batchId)?.cnt || 0);
+        if (after <= have) {
+          logActivity(`Design wave made no progress (${after}/${genTotal}); backing off before retry`, {
+            batchId,
+            level: "WARN",
+          });
+          await this.sleep(apiKeyPoolSize() > 1 ? 2500 : 8000);
+        }
+      }
 
-          const elapsed = Number(((Date.now() - startedMs) / 1000).toFixed(1));
-          db.prepare(`UPDATE batches SET elapsed_sec = ?, updated_at = ? WHERE batch_id = ?`).run(
-            elapsed,
+      if (this.aborted) {
+        return;
+      }
+
+      this.current_step = 4;
+      this.current_action = "Design funnel complete — continuing build/verify/calibration pipeline...";
+      logActivity("Design funnel complete. Starting build & calibration funnel via Python orchestrator.", {
+        batchId,
+        step: 4,
+        level: "INFO",
+      });
+
+      // Retry Python funnel in-place a few times before bubbling to the continuous loop.
+      let funnelAttempts = 0;
+      let lastFunnelErr: Error | null = null;
+      while (!this.aborted && funnelAttempts < 3) {
+        funnelAttempts += 1;
+        try {
+          await this.runPythonFunnel(batchId);
+          const fresh = db.prepare(`SELECT * FROM batches WHERE batch_id = ?`).get(batchId);
+          this.current_action = String(fresh?.stop_reason || "Funnel finished");
+          logActivity(`Batch funnel finished: ${this.current_action}`, { batchId, level: "SUCCESS" });
+          lastFunnelErr = null;
+          break;
+        } catch (funnelErr) {
+          lastFunnelErr = funnelErr instanceof Error ? funnelErr : new Error(String(funnelErr));
+          const msg = lastFunnelErr.message;
+          this.last_error = msg;
+          this.current_action = `Python funnel retry ${funnelAttempts}/3: ${msg.slice(0, 160)}`;
+          logActivity(this.current_action, { batchId, step: 4, level: "WARN" });
+          db.prepare(`UPDATE batches SET status = 'PAUSED', stop_reason = ?, updated_at = ? WHERE batch_id = ?`).run(
+            `Auto-retry ${funnelAttempts}/3: ${msg}`.slice(0, 500),
             utcNow(),
             batchId,
           );
+          if (funnelAttempts < 3 && !this.aborted) {
+            await this.sleep(Math.min(60_000, 4000 * funnelAttempts));
+            db.prepare(
+              `UPDATE batches SET status = 'RUNNING', stop_reason = '', updated_at = ? WHERE batch_id = ?`,
+            ).run(utcNow(), batchId);
+          }
         }
-      };
-
-      await Promise.all(
-        Array.from({ length: Math.min(concurrency, Math.max(1, needed)) }, (_, idx) => runDesignWorker(idx + 1)),
-      );
-
-      if (this.aborted) return;
-
-      // Check whether Docker + harbor CLI exist before container grading (never simulate fake results)
-      let hasHarbor = false;
-      try {
-        execFileSync("which", ["harbor"]);
-        execFileSync("which", ["docker"]);
-        hasHarbor = true;
-      } catch {
-        hasHarbor = false;
       }
-
-      if (!hasHarbor && !String(batch.custom_grade_cmd || "").trim()) {
-        const msg =
-          "Design Funnel complete. Steps 4-20 (container build, Oracle/NOP & Blind 1-5 Harbor grading) require Docker + `harbor` CLI — download this workspace and run `./start.sh` or `docker compose up -d` on Ubuntu to resume automatically from SQLite WAL.";
-        db.prepare(`UPDATE batches SET status = 'PAUSED', stop_reason = ?, updated_at = ? WHERE batch_id = ?`).run(
-          msg,
-          utcNow(),
-          batchId,
-        );
-        logActivity(msg, { batchId, step: 3, level: "WARN" });
-        this.active = false;
-        this.mode = "IDLE";
-        this.status_label = "PAUSED (UBUNTU HARBOR NEEDED FOR BUILD)";
-        this.current_action = msg;
+      if (lastFunnelErr) {
+        throw lastFunnelErr;
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      this.active = false;
-      this.mode = "IDLE";
       this.last_error = msg;
-      this.status_label = "ERROR";
       this.current_action = msg;
       db.prepare(`UPDATE batches SET status = 'PAUSED', stop_reason = ?, updated_at = ? WHERE batch_id = ?`).run(
-        msg,
+        msg.slice(0, 500),
         utcNow(),
         batchId,
       );
       logActivity(msg, { batchId, level: "ERROR" });
+      throw err instanceof Error ? err : new Error(msg);
     }
   }
 }
@@ -801,13 +1447,21 @@ function buildStatusPayload(batchIdQuery = "") {
     null;
 
   const activeBid = batch ? String(batch.batch_id) : "";
-  const tasks = activeBid
-    ? db.prepare(`SELECT t.*, a.scratch_dir, a.package_dir, a.archive_path, a.reject_reason, a.useful_components_json, a.package_files_json FROM tasks t LEFT JOIN task_artifacts a ON t.task_id = a.task_id WHERE t.batch_id = ? ORDER BY t.ranking_score DESC, t.updated_at DESC LIMIT 300`).all(activeBid)
-    : db.prepare(`SELECT t.*, a.scratch_dir, a.package_dir, a.archive_path, a.reject_reason, a.useful_components_json, a.package_files_json FROM tasks t LEFT JOIN task_artifacts a ON t.task_id = a.task_id ORDER BY t.ranking_score DESC, t.updated_at DESC LIMIT 300`).all();
+  const batchStatus = batch ? String(batch.status || "") : "";
+  // After Reset the board must stay empty even if a RESET batch row remains.
+  const tasks =
+    !activeBid || batchStatus === "RESET"
+      ? []
+      : db
+          .prepare(
+            `SELECT t.*, a.scratch_dir, a.package_dir, a.archive_path, a.reject_reason, a.useful_components_json, a.package_files_json FROM tasks t LEFT JOIN task_artifacts a ON t.task_id = a.task_id WHERE t.batch_id = ? ORDER BY t.ranking_score DESC, t.updated_at DESC LIMIT 300`,
+          )
+          .all(activeBid);
 
   const stageCounts: Record<string, number> = {
     WAITING: 0,
     DESIGNING: 0,
+    SPARE: 0,
     BUILDING: 0,
     VERIFYING: 0,
     CALIBRATING: 0,
@@ -826,14 +1480,16 @@ function buildStatusPayload(batchIdQuery = "") {
     tasks[0] ||
     null;
 
-  const diskBytes =
-    dirSizeBytes(path.dirname(DB_PATH)) +
-    dirSizeBytes(SCRATCH_ROOT) +
-    dirSizeBytes(TASKS_ROOT) +
-    dirSizeBytes(EXPORTS_ROOT);
+  const diskBytes = cachedDiskUsageBytes();
+  const batchOut = batch
+    ? {
+        ...batch,
+        elapsed_sec: liveBatchElapsedSec(batch as Record<string, unknown>, Boolean(worker.active)),
+      }
+    : null;
 
   return {
-    batch,
+    batch: batchOut,
     batches: db.prepare(`SELECT * FROM batches ORDER BY started_at DESC LIMIT 15`).all(),
     worker,
     disk_usage_bytes: diskBytes,
@@ -849,6 +1505,7 @@ function buildStatusPayload(batchIdQuery = "") {
         stageCounts.HARDENING,
       retired_count: stageCounts.RETIRED,
       waiting_count: stageCounts.WAITING,
+      spare_count: stageCounts.SPARE,
       stage_counts: stageCounts,
       target_batch_size: batch ? Number(batch.target_qualified) : settings.TARGET_BATCH_SIZE,
     },
@@ -860,7 +1517,9 @@ function buildStatusPayload(batchIdQuery = "") {
     diagnostics: db.prepare(`SELECT * FROM diagnostics ORDER BY created_at DESC LIMIT 80`).all(),
     interventions: db.prepare(`SELECT * FROM interventions ORDER BY created_at DESC LIMIT 60`).all(),
     learned_patterns: db
-      .prepare(`SELECT * FROM learned_patterns ORDER BY times_triggered DESC, success_count DESC LIMIT 80`)
+      .prepare(
+        `SELECT * FROM learned_patterns ORDER BY COALESCE(weight_score, 1.0) DESC, success_count DESC, times_triggered DESC LIMIT 80`
+      )
       .all(),
   };
 }
@@ -915,6 +1574,13 @@ router.post("/settings", (req: Request, res: Response) => {
   if (rawKey && !rawKey.includes("••••")) {
     updates.OPENAI_API_KEY = rawKey;
   }
+  const rawKeys = typeof b.OPENAI_API_KEYS === "string" ? b.OPENAI_API_KEYS.trim() : "";
+  if (rawKeys && !rawKeys.includes("••••")) {
+    updates.OPENAI_API_KEYS = rawKeys;
+    // Keep primary OPENAI_API_KEY as the first pool entry for compatibility.
+    const first = rawKeys.split(/[\s,;]+/).map((s) => s.trim()).find(Boolean);
+    if (first) updates.OPENAI_API_KEY = first;
+  }
   writeDotEnv(updates);
   logActivity("Updated .env Autopilot settings from Control Room UI.");
   res.json({ saved: true, settings: readSettings() });
@@ -942,10 +1608,18 @@ router.post("/autopilot/resume", async (req: Request, res: Response) => {
   const db = getDb();
   const qBid = String(req.query.batch_id || "").trim();
   const latest = qBid
-    ? db.prepare(`SELECT batch_id FROM batches WHERE batch_id = ?`).get(qBid)
-    : db.prepare(`SELECT batch_id FROM batches ORDER BY started_at DESC LIMIT 1`).get();
+    ? db.prepare(`SELECT batch_id, status FROM batches WHERE batch_id = ?`).get(qBid)
+    : db
+        .prepare(
+          `SELECT batch_id, status FROM batches WHERE IFNULL(status, '') NOT IN ('RESET', 'COMPLETED') ORDER BY started_at DESC LIMIT 1`,
+        )
+        .get();
   if (!latest) {
-    res.status(404).json({ detail: "No batch exists to resume." });
+    res.status(404).json({ detail: "No batch exists to resume. Use Start for a fresh batch." });
+    return;
+  }
+  if (String(latest.status || "") === "RESET") {
+    res.status(409).json({ detail: "That batch was reset. Use Start for a fresh batch." });
     return;
   }
   const result = await controller.start({}, { resumeBatchId: String(latest.batch_id) });
@@ -962,6 +1636,10 @@ router.post("/autopilot/stop", (_req: Request, res: Response) => {
 
 router.post("/autopilot/pause", (_req: Request, res: Response) => {
   res.json(controller.stop());
+});
+
+router.post("/autopilot/reset", (_req: Request, res: Response) => {
+  res.json(controller.reset());
 });
 
 router.get("/candidates/:taskId", (req: Request, res: Response) => {

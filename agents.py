@@ -70,7 +70,7 @@ def sanitize_task_name(raw_name: str) -> str:
     return slug[:44].rstrip("-_")
 
 
-def _model_for(env_var: str, default: str = "gpt-4o") -> str:
+def _model_for(env_var: str, default: str = "sensenova-6.8-flash") -> str:
     return os.environ.get(env_var, "").strip() or default
 
 
@@ -121,35 +121,56 @@ def run_design_phase(
         f"{learned_context}\n\nGenerate distinct, deep engineering benchmark concepts."
     )
 
-    out_a = memory_db.call_llm_json(
-        explicit_model=design_model,
-        system_prompt=agent_a_prompt,
-        user_prompt=user_ctx,
-        temperature=0.55,
-    )
-    out_b = memory_db.call_llm_json(
-        explicit_model=design_model,
-        system_prompt=agent_b_prompt,
-        user_prompt=user_ctx,
-        temperature=0.65,
-    )
+    # Run Design A/B concurrently (different temps + nearby keys) for speed + diversity.
+    from concurrent.futures import ThreadPoolExecutor, as_completed
 
+    snap = memory_db.snapshot_llm_context()
+    pool_n = max(1, memory_db.api_key_pool_size())
+    base_idx = int(snap.get("api_key_index") or 0)
     all_concepts: List[Dict[str, Any]] = []
-    for src in (out_a, out_b):
-        items = src.get("concepts")
-        if isinstance(items, list):
-            for c in items:
-                if isinstance(c, dict):
-                    all_concepts.append(c)
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="design-ab") as pool:
+        futs = [
+            pool.submit(
+                memory_db.run_with_llm_context,
+                snap,
+                memory_db.call_llm_json,
+                api_key_index=base_idx % pool_n,
+                explicit_model=design_model,
+                system_prompt=agent_a_prompt,
+                user_prompt=user_ctx,
+                temperature=0.55,
+            ),
+            pool.submit(
+                memory_db.run_with_llm_context,
+                snap,
+                memory_db.call_llm_json,
+                api_key_index=(base_idx + 1) % pool_n,
+                explicit_model=design_model,
+                system_prompt=agent_b_prompt,
+                user_prompt=user_ctx,
+                temperature=0.65,
+            ),
+        ]
+        for fut in as_completed(futs):
+            src = fut.result()
+            items = src.get("concepts") if isinstance(src, dict) else None
+            if isinstance(items, list):
+                for c in items:
+                    if isinstance(c, dict):
+                        all_concepts.append(c)
 
     if len(all_concepts) < 2:
         raise RuntimeError("Design Agents did not return enough candidate concepts.")
 
-    # Step 2 & 3: Review, Rank & Select Strongest
+    # Step 2 & 3: Review, Rank & Select Strongest (smarter gate — prefer buildable rigor)
     selector_system = (
         "You are the Design Reviewer & Selector Agent. Score and rank ALL candidate concepts "
         "on design novelty (0.0-1.0), cluster independence, exactness, rollback depth, and "
         "anti-shortcut resilience, then select the SINGLE strongest candidate.\n"
+        "Prefer concepts that are: (1) implementable as deterministic Python stdlib engines, "
+        "(2) have >=4 independent difficulty clusters, (3) force exact arithmetic + branching rollback, "
+        "(4) are hard for blind LLM solvers but have a clear oracleable spec. "
+        "Reject vague, geometry, or underspecified ideas.\n"
         "Return ONLY valid JSON:\n"
         "{\n"
         '  "ranked_concepts": [{"task_name": "...", "novelty_score": 0.85, "cluster_count": 4, "verdict": "..."}],\n'
@@ -251,12 +272,16 @@ def run_main_spec_agent(
         + "Write the complete, self-contained `instruction.md`."
     )
 
-    md = memory_db.call_llm_text(
+    # Spec stays single-call by default (SPEC_RACE_WIDTH=1) for reliability.
+    md = memory_db.call_llm_text_raced(
         model_name=main_model,
         system_prompt=system_prompt,
         user_prompt=user_prompt,
         temperature=0.15,
+        race_width=memory_db.spec_race_width(),
     )
+    if len(md.strip()) < 400:
+        raise RuntimeError("spec too short")
     if md.startswith("```"):
         md = re.sub(r"^```(?:markdown)?\s*", "", md)
         md = re.sub(r"\s*```$", "", md)
@@ -281,18 +306,27 @@ def run_main_reference_agent(
         "4) Fast algorithmic complexity (`sys.set_int_max_str_digits(0)` if supported, canonical Fraction formatting).\n"
         "5) CLI `if __name__ == '__main__':` accepting `sys.argv[1]` and printing canonical JSON to stdout.\n"
         "6) Modular ~220-420 line layout so a surgical < 100 changed-line patch can fix a defective starter.\n"
-        "Return ONLY valid JSON: `{\"reference_py\": \"...\"}`."
+        "Return ONLY valid JSON: `{\"reference_py\": \"...\"}`.\n"
+        "NEVER emit tool_call tags, exploration prose, or markdown — only the JSON object."
+    )
+
+    base_user = (
+        f"Concept:\n{json.dumps(concept, indent=2)}\n\n{learned_context}\n\n"
+        f"--- INSTRUCTION.MD ---\n{instruction_md}\n\n"
+        "Emit COMPLETE reference_py (>=200 chars) with if __name__ == '__main__' and sys.argv CLI."
     )
 
     out = memory_db.call_llm_json(
         explicit_model=main_model,
         system_prompt=system_prompt,
-        user_prompt=f"Concept:\n{json.dumps(concept, indent=2)}\n\n{learned_context}\n\n--- INSTRUCTION.MD ---\n{instruction_md}",
-        temperature=0.1,
+        user_prompt=base_user,
+        temperature=0.08,
     )
     ref_py = str(out.get("reference_py") or "").strip() + "\n"
     if len(ref_py) < 200:
         raise RuntimeError("Reference Agent returned empty/insufficient reference.py")
+    if "__main__" not in ref_py or "sys.argv" not in ref_py:
+        raise RuntimeError("reference.py missing CLI main (if __name__ == '__main__' + sys.argv)")
 
     solve_sh = (
         "#!/usr/bin/env bash\n"
@@ -338,6 +372,8 @@ def run_main_defective_starter_agent(
         temperature=0.15,
     )
     starter_py = strip_leak_comments(str(out.get("deployed_program_py") or ""))
+    if len(starter_py.strip()) < 200:
+        raise RuntimeError("empty/insufficient deployed_program.py")
     diff_lines = count_changed_lines(starter_py, reference_py)
 
     if diff_lines >= 95 or diff_lines < 12:
@@ -387,7 +423,10 @@ def run_independent_test_agent(
     Steps 7 & 8: Independently build verifier cases + analytical stress cases.
     STRICT ZERO ACCESS to reference.py, solution/, or deployed_program.py.
     """
-    test_model = _model_for("TEST_AGENT_MODEL", "gpt-4o")
+    # Prefer flash-lite for cases (speed); fall back to TEST_AGENT_MODEL.
+    proxy = (_model_for("PROXY_MODELS", "sensenova-6.8-flash-lite").split(",")[0].strip()
+             or "sensenova-6.8-flash-lite")
+    test_model = proxy if "lite" in proxy or proxy else _model_for("TEST_AGENT_MODEL", "gpt-4o")
 
     system_prompt = (
         "You are the Independent Verifier & Stress Suite Author. You have ZERO access to reference.py or deployed_program.py.\n"
@@ -402,14 +441,18 @@ def run_independent_test_agent(
         "Return ONLY valid JSON: `{\"cases_py\": \"...\"}`."
     )
 
+    # No multi-key race here — step 7 was hanging under nested race load.
+    # Single compact call with fewer retries keeps the build moving.
     out = memory_db.call_llm_json(
         explicit_model=test_model,
         system_prompt=system_prompt,
         user_prompt=(
             f"Public sample files: {', '.join(sample_names) or 'none'}\n\n"
-            f"{learned_context}\n\n--- INSTRUCTION.MD (SOLE SOURCE OF TRUTH) ---\n{instruction_md}"
+            f"{learned_context}\n\n--- INSTRUCTION.MD (SOLE SOURCE OF TRUTH) ---\n{instruction_md}\n\n"
+            "Keep cases_py compact but complete (all required generators). JSON only."
         ),
-        temperature=0.15,
+        temperature=0.1,
+        max_attempts=3,
     )
     cases_py = str(out.get("cases_py") or "").strip() + "\n"
     if len(cases_py) < 300:

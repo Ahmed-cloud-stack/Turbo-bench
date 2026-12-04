@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   BookOpen,
@@ -10,6 +10,7 @@ import {
   RotateCcw,
   Settings2,
   Square,
+  Trash2,
   Zap,
 } from 'lucide-react';
 
@@ -139,6 +140,7 @@ interface StatusPayload {
     qualified_count: number;
     retired_count: number;
     waiting_count: number;
+    spare_count?: number;
     target_batch_size: number;
     stage_counts: Record<string, number>;
   };
@@ -173,6 +175,7 @@ interface CandidateDetailPayload {
 const STAGES = [
   'ALL',
   'DESIGNING',
+  'SPARE',
   'BUILDING',
   'VERIFYING',
   'CALIBRATING',
@@ -205,6 +208,8 @@ function stageBadgeClass(stage: string) {
       return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40';
     case 'RETIRED':
       return 'bg-rose-500/15 text-rose-300 border-rose-500/40';
+    case 'SPARE':
+      return 'bg-slate-500/15 text-slate-300 border-slate-500/40';
     case 'HARDENING':
       return 'bg-amber-500/15 text-amber-300 border-amber-500/40';
     case 'CALIBRATING':
@@ -232,33 +237,68 @@ export default function App() {
   const [genCandidates, setGenCandidates] = useState(20);
   const [targetQualified, setTargetQualified] = useState(3);
   const [maxRevisions, setMaxRevisions] = useState(10);
-  const [designWorkers, setDesignWorkers] = useState(4);
+  const [designWorkers, setDesignWorkers] = useState(2);
   const [builders, setBuilders] = useState(2);
-  const [calibWorkers, setCalibWorkers] = useState(3);
+  const [calibWorkers, setCalibWorkers] = useState(2);
   const [perfGraders, setPerfGraders] = useState(1);
   const [maxHours, setMaxHours] = useState(24);
   const [maxTokens, setMaxTokens] = useState(5000000);
   const [maxCost, setMaxCost] = useState(50);
   const [repoName, setRepoName] = useState('harbor-tasks');
-  const [modelProfile, setModelProfile] = useState('gpt-4o-frontier');
+  const [modelProfile, setModelProfile] = useState('sensenova-6.8');
   const [customGradeCmd, setCustomGradeCmd] = useState('');
 
   // Settings form state
-  const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
+  const [baseUrl, setBaseUrl] = useState('https://token.sensenova.ai/v1');
   const [apiKeyInput, setApiKeyInput] = useState('');
-  const [designModel, setDesignModel] = useState('gpt-4o');
-  const [mainModel, setMainModel] = useState('gpt-4o');
-  const [testModel, setTestModel] = useState('gpt-4o');
-  const [blindModels, setBlindModels] = useState('gpt-4o,gpt-4o-mini,o3-mini,gpt-4.1,gpt-4o');
-  const [proxyModels, setProxyModels] = useState('gpt-4o-mini,o3-mini');
+  const [designModel, setDesignModel] = useState('sensenova-6.8-flash');
+  const [mainModel, setMainModel] = useState('sensenova-6.8-flash');
+  const [testModel, setTestModel] = useState('sensenova-6.8-flash');
+  const [blindModels, setBlindModels] = useState(
+    'sensenova-6.8-flash,sensenova-6.8-flash-lite,sensenova-6.8-flash,sensenova-6.8-flash-lite,sensenova-6.8-flash',
+  );
+  const [proxyModels, setProxyModels] = useState('sensenova-6.8-flash-lite');
   const [autoPkg, setAutoPkg] = useState(true);
   const [autoZip, setAutoZip] = useState(true);
   const [autoPush, setAutoPush] = useState(false);
-  const [formHydrated, setFormHydrated] = useState(false);
+  // Ref avoids stale closure: status poll runs on an interval and must NOT
+  // overwrite local edits every 2.5s after the first settings hydrate.
+  const formHydratedRef = useRef(false);
 
   const notify = (msg: string, isError = false) => {
     setToast({ msg, isError });
     window.setTimeout(() => setToast(null), 4000);
+  };
+
+  const applySettingsToForm = (s: StatusPayload['settings']) => {
+    if (!s) return;
+    setDomain(s.TARGET_DOMAIN || 'Mixed');
+    setGenCandidates(s.GENERATE_CANDIDATES || 20);
+    setTargetQualified(s.TARGET_BATCH_SIZE || 3);
+    setMaxRevisions(s.MAX_REVISIONS_PER_TASK || 10);
+    setDesignWorkers(s.CONCURRENT_DESIGN_WORKERS || 2);
+    setBuilders(s.CONCURRENT_BUILDERS || 2);
+    setCalibWorkers(s.CALIBRATION_WORKERS || 2);
+    setPerfGraders(s.PERFORMANCE_GRADERS || 1);
+    setMaxHours(s.MAX_RUNTIME_HOURS || 24);
+    setMaxTokens(s.MAX_TOKEN_BUDGET || 5000000);
+    setMaxCost(s.MAX_COST_USD || 50);
+    setRepoName(s.REPOSITORY_NAME || 'harbor-tasks');
+    setModelProfile(s.MODEL_PROFILE || 'sensenova-6.8');
+    setCustomGradeCmd(s.CUSTOM_GRADE_CMD || '');
+
+    setBaseUrl(s.OPENAI_BASE_URL || 'https://token.sensenova.ai/v1');
+    setDesignModel(s.DESIGN_MODEL || 'sensenova-6.8-flash');
+    setMainModel(s.MAIN_MODEL || 'sensenova-6.8-flash');
+    setTestModel(s.TEST_AGENT_MODEL || 'sensenova-6.8-flash');
+    setBlindModels(
+      s.BLIND_SOLVER_MODELS ||
+        'sensenova-6.8-flash,sensenova-6.8-flash-lite,sensenova-6.8-flash,sensenova-6.8-flash-lite,sensenova-6.8-flash',
+    );
+    setProxyModels(s.PROXY_MODELS || 'sensenova-6.8-flash-lite');
+    setAutoPkg(Boolean(s.AUTO_PACKAGE));
+    setAutoZip(Boolean(s.AUTO_ZIP));
+    setAutoPush(Boolean(s.AUTO_GIT_PUSH));
   };
 
   const fetchDetail = async (taskId: string) => {
@@ -273,40 +313,23 @@ export default function App() {
     }
   };
 
+  const statusFetchedAtRef = useRef(Date.now());
+  const statusInFlightRef = useRef(false);
+  const [clockTick, setClockTick] = useState(0);
+
   const refreshStatus = async () => {
+    if (statusInFlightRef.current) return;
+    statusInFlightRef.current = true;
     try {
-      const r = await fetch('/api/status');
+      const r = await fetch('/api/status', { cache: 'no-store' });
       if (!r.ok) return;
       const data = (await r.json()) as StatusPayload;
+      statusFetchedAtRef.current = Date.now();
       setStatusData(data);
 
-      if (!formHydrated && data.settings) {
-        const s = data.settings;
-        setDomain(s.TARGET_DOMAIN || 'Mixed');
-        setGenCandidates(s.GENERATE_CANDIDATES || 20);
-        setTargetQualified(s.TARGET_BATCH_SIZE || 3);
-        setMaxRevisions(s.MAX_REVISIONS_PER_TASK || 10);
-        setDesignWorkers(s.CONCURRENT_DESIGN_WORKERS || 4);
-        setBuilders(s.CONCURRENT_BUILDERS || 2);
-        setCalibWorkers(s.CALIBRATION_WORKERS || 3);
-        setPerfGraders(s.PERFORMANCE_GRADERS || 1);
-        setMaxHours(s.MAX_RUNTIME_HOURS || 24);
-        setMaxTokens(s.MAX_TOKEN_BUDGET || 5000000);
-        setMaxCost(s.MAX_COST_USD || 50);
-        setRepoName(s.REPOSITORY_NAME || 'harbor-tasks');
-        setModelProfile(s.MODEL_PROFILE || 'gpt-4o-frontier');
-        setCustomGradeCmd(s.CUSTOM_GRADE_CMD || '');
-
-        setBaseUrl(s.OPENAI_BASE_URL || 'https://api.openai.com/v1');
-        setDesignModel(s.DESIGN_MODEL || 'gpt-4o');
-        setMainModel(s.MAIN_MODEL || 'gpt-4o');
-        setTestModel(s.TEST_AGENT_MODEL || 'gpt-4o');
-        setBlindModels(s.BLIND_SOLVER_MODELS || '');
-        setProxyModels(s.PROXY_MODELS || '');
-        setAutoPkg(Boolean(s.AUTO_PACKAGE));
-        setAutoZip(Boolean(s.AUTO_ZIP));
-        setAutoPush(Boolean(s.AUTO_GIT_PUSH));
-        setFormHydrated(true);
+      if (!formHydratedRef.current && data.settings) {
+        applySettingsToForm(data.settings);
+        formHydratedRef.current = true;
       }
 
       const targetId = selectedTaskId || data.active_task?.task_id || '';
@@ -316,13 +339,29 @@ export default function App() {
       }
     } catch {
       // ignore
+    } finally {
+      statusInFlightRef.current = false;
     }
   };
 
+  // Steady board/metrics poll — independent of selected candidate.
   useEffect(() => {
     void refreshStatus();
-    const timer = window.setInterval(() => void refreshStatus(), 2500);
+    const timer = window.setInterval(() => void refreshStatus(), 1000);
     return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Smooth Runtime clock between polls while Autopilot is active.
+  useEffect(() => {
+    if (!statusData?.worker?.active) return;
+    const timer = window.setInterval(() => setClockTick((n) => n + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [statusData?.worker?.active]);
+
+  // Refresh inspector when the selected candidate changes.
+  useEffect(() => {
+    if (selectedTaskId) void fetchDetail(selectedTaskId);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedTaskId]);
 
@@ -404,6 +443,58 @@ export default function App() {
     }
   };
 
+  const handleReset = async () => {
+    const ok = window.confirm(
+      'Reset stops Autopilot and deletes ALL candidates from the board (including QUALIFIED). Continue?',
+    );
+    if (!ok) return;
+    try {
+      const d = (await postAction('/api/autopilot/reset')) as {
+        removed?: number;
+        tasks_remaining?: number;
+      };
+      setSelectedTaskId('');
+      setDetail(null);
+      setStageFilter('ALL');
+      setStatusData((prev) =>
+        prev
+          ? {
+              ...prev,
+              tasks: [],
+              active_task: null,
+              stats: {
+                ...prev.stats,
+                total_tasks: 0,
+                active_count: 0,
+                qualified_count: 0,
+                retired_count: 0,
+                waiting_count: 0,
+                spare_count: 0,
+                target_batch_size: prev.stats.target_batch_size,
+                stage_counts: {
+                  WAITING: 0,
+                  DESIGNING: 0,
+                  SPARE: 0,
+                  BUILDING: 0,
+                  VERIFYING: 0,
+                  CALIBRATING: 0,
+                  HARDENING: 0,
+                  QUALIFIED: 0,
+                  RETIRED: 0,
+                },
+              },
+            }
+          : prev,
+      );
+      notify(
+        `Reset done — removed ${d.removed ?? 0} candidate(s). Board empty (${d.tasks_remaining ?? 0} left).`,
+      );
+      await refreshStatus();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Failed to reset', true);
+    }
+  };
+
   const handleSaveSettings = async () => {
     try {
       await postAction('/api/settings', {
@@ -420,7 +511,8 @@ export default function App() {
         AUTO_GIT_PUSH: autoPush,
       });
       setApiKeyInput('');
-      setFormHydrated(false);
+      // Keep the values the user just saved; do not re-clobber from poll.
+      formHydratedRef.current = true;
       notify('Saved .env Autopilot configuration.');
       await refreshStatus();
     } catch (e) {
@@ -432,6 +524,14 @@ export default function App() {
   const stats = statusData?.stats;
   const worker = statusData?.worker;
   const pools = worker?.pool_counts ?? { design: 0, builder: 0, calibration: 0 };
+  const liveRuntimeSec = (() => {
+    const base = Number(batch?.elapsed_sec ?? 0);
+    if (!worker?.active) return base;
+    // clockTick forces a re-render each second while running.
+    void clockTick;
+    const drift = Math.max(0, (Date.now() - statusFetchedAtRef.current) / 1000);
+    return base + drift;
+  })();
   const filteredTasks = (statusData?.tasks ?? []).filter(
     (t) => stageFilter === 'ALL' || t.stage === stageFilter,
   );
@@ -480,6 +580,14 @@ export default function App() {
             >
               <Square className="w-3.5 h-3.5" /> Stop
             </button>
+            <button
+              type="button"
+              onClick={handleReset}
+              data-testid="button-reset-autopilot"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#141c2c] hover:bg-rose-500/20 border border-[#233047] hover:border-rose-500/50 text-[#c9d4e5] hover:text-rose-200 font-semibold text-xs cursor-pointer"
+            >
+              <Trash2 className="w-3.5 h-3.5" /> Reset
+            </button>
             <a
               href="/api/export"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#141c2c] hover:bg-[#1b263b] border border-[#233047] text-[#e6edf7] font-semibold text-xs"
@@ -493,12 +601,15 @@ export default function App() {
         <div className="max-w-[1480px] mx-auto mt-3 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-11 gap-2">
           {[
             ['Batch', batch ? batch.batch_name : 'No Batch'],
-            ['Runtime', formatDuration(batch?.elapsed_sec ?? 0)],
+            ['Runtime', formatDuration(liveRuntimeSec)],
             ['Candidates', `${stats?.total_tasks ?? 0} / ${batch?.generate_candidates ?? genCandidates}`],
             ['Active', String(stats?.active_count ?? 0)],
             ['Qualified', `${stats?.qualified_count ?? 0} / ${stats?.target_batch_size ?? targetQualified}`],
             ['Retired', String(stats?.retired_count ?? 0)],
-            ['Waiting', String(stats?.waiting_count ?? 0)],
+            [
+              'Wait/Spare',
+              `${stats?.waiting_count ?? 0} / ${stats?.spare_count ?? stats?.stage_counts?.SPARE ?? 0}`,
+            ],
             ['API Tokens', Number(batch?.tokens_used ?? 0).toLocaleString()],
             ['Est. Cost', `$${Number(batch?.estimated_cost_usd ?? 0).toFixed(2)}`],
             ['Disk Usage', formatBytes(statusData?.disk_usage_bytes ?? 0)],
@@ -761,6 +872,13 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-amber-500/15 border border-amber-500/50 text-amber-200 font-semibold text-xs cursor-pointer"
                 >
                   Resume Interrupted Batch
+                </button>
+                <button
+                  type="button"
+                  onClick={handleReset}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-[#141c2c] border border-[#233047] hover:border-rose-500/50 text-[#c9d4e5] hover:text-rose-200 font-semibold text-xs cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Reset Stuck Candidates
                 </button>
               </div>
             </section>
