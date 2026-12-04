@@ -1,339 +1,1241 @@
-import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
-import { QueryClient, QueryClientProvider, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useState } from 'react';
 import {
-  Activity, ArrowDownToLine, ArrowRight, BookOpen, Check, CheckCircle2,
-  CircleHelp, Clock3, Command, Database, FileCode2, FolderGit2,
-  GitCommitHorizontal, GitPullRequest, LayoutDashboard, LoaderCircle,
-  Menu, Plus, RefreshCw, Search, Settings2, ShieldCheck, SlidersHorizontal,
-  Sparkles, X, XCircle,
+  Activity,
+  BookOpen,
+  Cpu,
+  Download,
+  FileCode2,
+  GitBranch,
+  Play,
+  RotateCcw,
+  Settings2,
+  Square,
+  Zap,
 } from 'lucide-react';
-import { Link, Route, Switch, useLocation } from 'wouter';
-import {
-  getGetFactoryOverviewQueryKey,
-  getGetFactorySettingsQueryKey,
-  getListFactoryDiagnosticsQueryKey,
-  getListFactoryPatternsQueryKey,
-  getListFactoryRepositoriesQueryKey,
-  getListFactoryTasksQueryKey,
-  useCreateFactoryDiagnostic,
-  useCreateFactoryPattern,
-  useExportFactoryCandidates,
-  useGetFactoryOverview,
-  useGetFactorySettings,
-  useListFactoryDiagnostics,
-  useListFactoryPatterns,
-  useListFactoryRepositories,
-  useListFactoryTasks,
-  useReviewFactoryTask,
-  useScanFactoryRepositories,
-  useUpdateFactorySettings,
-} from '@workspace/api-client-react';
-import type { FactoryTask } from '@workspace/api-client-react';
 
-const queryClient = new QueryClient({ defaultOptions: { queries: { staleTime: 15_000, retry: 1 } } });
+type TabKey = 'autopilot' | 'inspector' | 'memory' | 'settings';
 
-const navItems = [
-  { href: '/', label: 'Overview', icon: LayoutDashboard },
-  { href: '/tasks', label: 'Candidate review', icon: GitPullRequest },
-  { href: '/memory', label: 'Review memory', icon: BookOpen },
-  { href: '/settings', label: 'Settings', icon: Settings2 },
-];
-const categories = ['fairness', 'anti_cheat', 'benchmark_quality', 'scope'] as const;
-type Category = typeof categories[number];
-type TaskStatus = 'needs_review' | 'accepted' | 'rejected';
+interface StepItem {
+  step: number;
+  stage: string;
+  label: string;
+}
 
-function AppShell({ children }: { children: ReactNode }) {
-  const [path] = useLocation();
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const current = navItems.find((item) => item.href === path);
+interface BatchRecord {
+  batch_id: string;
+  batch_name: string;
+  domain: string;
+  generate_candidates: number;
+  target_qualified: number;
+  tokens_used: number;
+  estimated_cost_usd: number;
+  elapsed_sec: number;
+  status: string;
+  stop_reason: string;
+}
+
+interface TaskRecord {
+  task_id: string;
+  task_name: string;
+  domain: string;
+  stage: string;
+  current_step: number;
+  version: number;
+  ranking_score: number;
+  oracle_reward: number | null;
+  nop_reward: number | null;
+  mutation_killed: number;
+  mutation_total: number;
+  blind_pass_count: number;
+  solve_rate_critic: number;
+  estimated_cost_usd: number;
+  tokens_used: number;
+  branch_name: string;
+  commit_sha: string;
+  archive_path: string;
+  reject_reason: string;
+}
+
+interface WorkerJob {
+  job_id: string;
+  worker_pool: string;
+  worker_slot: string;
+  role: string;
+  step: number;
+  status: string;
+  detail: string;
+}
+
+interface LogEntry {
+  log_id: number;
+  level: string;
+  message: string;
+}
+
+interface InterventionRow {
+  intervention_id: string;
+  task_id: string;
+  version_from: number;
+  version_to: number;
+  symptom: string;
+  intervention_type: string;
+  intervention_summary: string;
+  clusters_added_json: string;
+  solve_rate_before: number | null;
+  solve_rate_after: number | null;
+  outcome: string;
+}
+
+interface LearnedPatternRow {
+  pattern_id: string;
+  category: string;
+  pattern_description: string;
+  rule_prompt: string;
+  times_triggered: number;
+  success_count: number;
+}
+
+interface FactorySettings {
+  OPENAI_BASE_URL: string;
+  has_openai_api_key: boolean;
+  openai_api_key_masked: string;
+  MODEL_PROFILE: string;
+  DESIGN_MODEL: string;
+  MAIN_MODEL: string;
+  TEST_AGENT_MODEL: string;
+  BLIND_SOLVER_MODELS: string;
+  PROXY_MODELS: string;
+  TARGET_DOMAIN: string;
+  GENERATE_CANDIDATES: number;
+  TARGET_BATCH_SIZE: number;
+  MAX_REVISIONS_PER_TASK: number;
+  CONCURRENT_DESIGN_WORKERS: number;
+  CONCURRENT_BUILDERS: number;
+  CALIBRATION_WORKERS: number;
+  PERFORMANCE_GRADERS: number;
+  MAX_RUNTIME_HOURS: number;
+  MAX_TOKEN_BUDGET: number;
+  MAX_COST_USD: number;
+  REPOSITORY_NAME: string;
+  AUTO_PACKAGE: boolean;
+  AUTO_ZIP: boolean;
+  AUTO_GIT_PUSH: boolean;
+  CUSTOM_GRADE_CMD: string;
+}
+
+interface StatusPayload {
+  batch: BatchRecord | null;
+  worker: {
+    active: boolean;
+    status_label: string;
+    current_action: string;
+    pool_counts: { design: number; builder: number; calibration: number };
+    worker_jobs: WorkerJob[];
+  };
+  disk_usage_bytes: number;
+  stats: {
+    total_tasks: number;
+    active_count: number;
+    qualified_count: number;
+    retired_count: number;
+    waiting_count: number;
+    target_batch_size: number;
+    stage_counts: Record<string, number>;
+  };
+  settings: FactorySettings;
+  steps_catalog: StepItem[];
+  active_task: TaskRecord | null;
+  tasks: TaskRecord[];
+  activity_logs: LogEntry[];
+  interventions: InterventionRow[];
+  learned_patterns: LearnedPatternRow[];
+}
+
+interface CandidateDetailPayload {
+  task: TaskRecord;
+  steps_catalog: StepItem[];
+  worker_tree: WorkerJob[];
+  console_logs: LogEntry[];
+  oracle_run: Record<string, unknown> | null;
+  nop_run: Record<string, unknown> | null;
+  blind_scoreboard: Array<Record<string, unknown>>;
+  critic_runs: Array<Record<string, unknown>>;
+  proxy_results: Array<Record<string, unknown>>;
+  mutation_results: Array<Record<string, unknown>>;
+  frozen_hashes: Record<string, string>;
+  ranking_breakdown: Record<string, unknown>;
+  retirement_dossier: Record<string, unknown>;
+  package_files: Array<{ path: string; bytes: number }>;
+  diagnostics: Array<Record<string, unknown>>;
+  interventions: InterventionRow[];
+}
+
+const STAGES = [
+  'ALL',
+  'DESIGNING',
+  'BUILDING',
+  'VERIFYING',
+  'CALIBRATING',
+  'HARDENING',
+  'QUALIFIED',
+  'RETIRED',
+  'WAITING',
+] as const;
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1073741824) return `${(bytes / 1048576).toFixed(1)} MB`;
+  return `${(bytes / 1073741824).toFixed(2)} GB`;
+}
+
+function formatDuration(sec: number) {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) return `${h}h ${m}m`;
+  if (m > 0) return `${m}m ${rem}s`;
+  return `${rem}s`;
+}
+
+function stageBadgeClass(stage: string) {
+  switch (stage) {
+    case 'QUALIFIED':
+      return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40';
+    case 'RETIRED':
+      return 'bg-rose-500/15 text-rose-300 border-rose-500/40';
+    case 'HARDENING':
+      return 'bg-amber-500/15 text-amber-300 border-amber-500/40';
+    case 'CALIBRATING':
+    case 'VERIFYING':
+      return 'bg-purple-500/15 text-purple-300 border-purple-500/40';
+    default:
+      return 'bg-blue-500/15 text-blue-300 border-blue-500/40';
+  }
+}
+
+export default function App() {
+  const [tab, setTab] = useState<TabKey>('autopilot');
+  const [statusData, setStatusData] = useState<StatusPayload | null>(null);
+  const [stageFilter, setStageFilter] = useState<string>('ALL');
+  const [selectedTaskId, setSelectedTaskId] = useState<string>('');
+  const [detail, setDetail] = useState<CandidateDetailPayload | null>(null);
+  const [filePreview, setFilePreview] = useState<{ path: string; content: string }>({
+    path: 'File Preview',
+    content: 'Select a package file to inspect its contents.',
+  });
+  const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
+
+  // Batch & Model form state
+  const [domain, setDomain] = useState('Mixed');
+  const [genCandidates, setGenCandidates] = useState(20);
+  const [targetQualified, setTargetQualified] = useState(3);
+  const [maxRevisions, setMaxRevisions] = useState(10);
+  const [designWorkers, setDesignWorkers] = useState(4);
+  const [builders, setBuilders] = useState(2);
+  const [calibWorkers, setCalibWorkers] = useState(3);
+  const [perfGraders, setPerfGraders] = useState(1);
+  const [maxHours, setMaxHours] = useState(24);
+  const [maxTokens, setMaxTokens] = useState(5000000);
+  const [maxCost, setMaxCost] = useState(50);
+  const [repoName, setRepoName] = useState('harbor-tasks');
+  const [modelProfile, setModelProfile] = useState('gpt-4o-frontier');
+  const [customGradeCmd, setCustomGradeCmd] = useState('');
+
+  // Settings form state
+  const [baseUrl, setBaseUrl] = useState('https://api.openai.com/v1');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [designModel, setDesignModel] = useState('gpt-4o');
+  const [mainModel, setMainModel] = useState('gpt-4o');
+  const [testModel, setTestModel] = useState('gpt-4o');
+  const [blindModels, setBlindModels] = useState('gpt-4o,gpt-4o-mini,o3-mini,gpt-4.1,gpt-4o');
+  const [proxyModels, setProxyModels] = useState('gpt-4o-mini,o3-mini');
+  const [autoPkg, setAutoPkg] = useState(true);
+  const [autoZip, setAutoZip] = useState(true);
+  const [autoPush, setAutoPush] = useState(false);
+  const [formHydrated, setFormHydrated] = useState(false);
+
+  const notify = (msg: string, isError = false) => {
+    setToast({ msg, isError });
+    window.setTimeout(() => setToast(null), 4000);
+  };
+
+  const fetchDetail = async (taskId: string) => {
+    if (!taskId) return;
+    try {
+      const r = await fetch(`/api/candidates/${encodeURIComponent(taskId)}`);
+      if (r.ok) {
+        setDetail((await r.json()) as CandidateDetailPayload);
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  };
+
+  const refreshStatus = async () => {
+    try {
+      const r = await fetch('/api/status');
+      if (!r.ok) return;
+      const data = (await r.json()) as StatusPayload;
+      setStatusData(data);
+
+      if (!formHydrated && data.settings) {
+        const s = data.settings;
+        setDomain(s.TARGET_DOMAIN || 'Mixed');
+        setGenCandidates(s.GENERATE_CANDIDATES || 20);
+        setTargetQualified(s.TARGET_BATCH_SIZE || 3);
+        setMaxRevisions(s.MAX_REVISIONS_PER_TASK || 10);
+        setDesignWorkers(s.CONCURRENT_DESIGN_WORKERS || 4);
+        setBuilders(s.CONCURRENT_BUILDERS || 2);
+        setCalibWorkers(s.CALIBRATION_WORKERS || 3);
+        setPerfGraders(s.PERFORMANCE_GRADERS || 1);
+        setMaxHours(s.MAX_RUNTIME_HOURS || 24);
+        setMaxTokens(s.MAX_TOKEN_BUDGET || 5000000);
+        setMaxCost(s.MAX_COST_USD || 50);
+        setRepoName(s.REPOSITORY_NAME || 'harbor-tasks');
+        setModelProfile(s.MODEL_PROFILE || 'gpt-4o-frontier');
+        setCustomGradeCmd(s.CUSTOM_GRADE_CMD || '');
+
+        setBaseUrl(s.OPENAI_BASE_URL || 'https://api.openai.com/v1');
+        setDesignModel(s.DESIGN_MODEL || 'gpt-4o');
+        setMainModel(s.MAIN_MODEL || 'gpt-4o');
+        setTestModel(s.TEST_AGENT_MODEL || 'gpt-4o');
+        setBlindModels(s.BLIND_SOLVER_MODELS || '');
+        setProxyModels(s.PROXY_MODELS || '');
+        setAutoPkg(Boolean(s.AUTO_PACKAGE));
+        setAutoZip(Boolean(s.AUTO_ZIP));
+        setAutoPush(Boolean(s.AUTO_GIT_PUSH));
+        setFormHydrated(true);
+      }
+
+      const targetId = selectedTaskId || data.active_task?.task_id || '';
+      if (targetId) {
+        if (!selectedTaskId) setSelectedTaskId(targetId);
+        void fetchDetail(targetId);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    void refreshStatus();
+    const timer = window.setInterval(() => void refreshStatus(), 2500);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedTaskId]);
+
+  const buildLaunchBody = () => ({
+    TARGET_DOMAIN: domain,
+    GENERATE_CANDIDATES: genCandidates,
+    TARGET_BATCH_SIZE: targetQualified,
+    MAX_REVISIONS_PER_TASK: maxRevisions,
+    CONCURRENT_DESIGN_WORKERS: designWorkers,
+    CONCURRENT_BUILDERS: builders,
+    CALIBRATION_WORKERS: calibWorkers,
+    PERFORMANCE_GRADERS: perfGraders,
+    MAX_RUNTIME_HOURS: maxHours,
+    MAX_TOKEN_BUDGET: maxTokens,
+    MAX_COST_USD: maxCost,
+    REPOSITORY_NAME: repoName,
+    MODEL_PROFILE: modelProfile,
+    CUSTOM_GRADE_CMD: customGradeCmd,
+  });
+
+  const postAction = async (url: string, body?: unknown) => {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body ?? {}),
+    });
+    const d = (await r.json().catch(() => ({}))) as { detail?: string };
+    if (!r.ok) {
+      throw new Error(d.detail || `Request failed (${r.status})`);
+    }
+    return d;
+  };
+
+  const handleStartBatch = async () => {
+    try {
+      await postAction('/api/autopilot/start', buildLaunchBody());
+      notify('24/7 Autopilot batch started.');
+      await refreshStatus();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to start batch';
+      notify(msg, true);
+      if (msg.includes('OPENAI_API_KEY')) {
+        setTab('settings');
+      }
+    }
+  };
+
+  const handleRunOne = async () => {
+    try {
+      await postAction('/api/autopilot/run-one', buildLaunchBody());
+      notify('Started single-task funnel run.');
+      await refreshStatus();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to start single task';
+      notify(msg, true);
+      if (msg.includes('OPENAI_API_KEY')) {
+        setTab('settings');
+      }
+    }
+  };
+
+  const handleResume = async () => {
+    try {
+      await postAction('/api/autopilot/resume');
+      notify('Resumed batch from SQLite WAL.');
+      await refreshStatus();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Failed to resume', true);
+    }
+  };
+
+  const handleStop = async () => {
+    try {
+      await postAction('/api/autopilot/stop');
+      notify('Autopilot paused cleanly.');
+      await refreshStatus();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Failed to pause', true);
+    }
+  };
+
+  const handleSaveSettings = async () => {
+    try {
+      await postAction('/api/settings', {
+        ...buildLaunchBody(),
+        OPENAI_BASE_URL: baseUrl,
+        OPENAI_API_KEY: apiKeyInput,
+        DESIGN_MODEL: designModel,
+        MAIN_MODEL: mainModel,
+        TEST_AGENT_MODEL: testModel,
+        BLIND_SOLVER_MODELS: blindModels,
+        PROXY_MODELS: proxyModels,
+        AUTO_PACKAGE: autoPkg,
+        AUTO_ZIP: autoZip,
+        AUTO_GIT_PUSH: autoPush,
+      });
+      setApiKeyInput('');
+      setFormHydrated(false);
+      notify('Saved .env Autopilot configuration.');
+      await refreshStatus();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Save failed', true);
+    }
+  };
+
+  const batch = statusData?.batch;
+  const stats = statusData?.stats;
+  const worker = statusData?.worker;
+  const pools = worker?.pool_counts ?? { design: 0, builder: 0, calibration: 0 };
+  const filteredTasks = (statusData?.tasks ?? []).filter(
+    (t) => stageFilter === 'ALL' || t.stage === stageFilter,
+  );
+
   return (
-    <div className="app-shell">
-      <aside className={`sidebar ${mobileOpen ? 'sidebar-open' : ''}`}>
-        <Link href="/" className="brand" onClick={() => setMobileOpen(false)}>
-          <span className="brand-mark"><Command size={18} strokeWidth={2.3} /></span>
-          <span className="brand-copy"><strong>Benchmark</strong><small>FACTORY / OPERATOR</small></span>
-        </Link>
-        <div className="side-label">WORKSPACE</div>
-        <nav aria-label="Main navigation" className="side-nav">
-          {navItems.map(({ href, label, icon: Icon }) => (
-            <Link key={href} href={href} onClick={() => setMobileOpen(false)} className={`nav-link ${path === href ? 'active' : ''}`} data-testid={`link-${label.toLowerCase().replaceAll(' ', '-')}`}>
-              <Icon size={17} /><span>{label}</span>{href === '/tasks' && <span className="nav-pip" />}
-            </Link>
-          ))}
-        </nav>
-        <div className="sidebar-bottom">
-          <div className="safety-card">
-            <div className="safety-icon"><ShieldCheck size={17} /></div>
-            <strong>Human-reviewed by design</strong>
-            <p>Mined commits are inspected as metadata only. Nothing is executed here.</p>
+    <div className="min-h-screen bg-[#070b12] text-[#e6edf7] font-sans text-sm">
+      {/* STICKY CONTROL HEADER */}
+      <header className="sticky top-0 z-30 border-b border-[#233047] bg-[#070b12]/95 backdrop-blur px-5 py-3">
+        <div className="max-w-[1480px] mx-auto flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <Cpu className="w-5 h-5 text-blue-400" />
+            <span className="font-bold text-base tracking-tight">
+              24/7 Autopilot Harbor Benchmark Factory
+            </span>
+            <span
+              className={`px-2.5 py-0.5 rounded text-xs font-mono font-semibold border ${
+                worker?.active
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                  : 'bg-[#141c2c] text-[#8b9bb4] border-[#233047]'
+              }`}
+            >
+              {worker?.status_label || 'IDLE'}
+            </span>
           </div>
-          <div className="operator"><span className="operator-avatar">BF</span><div><strong>Maintainer console</strong><small>Sign-in not configured</small></div><span className="operator-dot" /></div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleStartBatch}
+              data-testid="button-start-autopilot"
+              className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-emerald-500 hover:bg-emerald-400 text-[#052318] font-bold text-xs cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" /> Start 24/7 Autopilot
+            </button>
+            <button
+              type="button"
+              onClick={handleResume}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/50 text-amber-200 font-semibold text-xs cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" /> Resume Batch
+            </button>
+            <button
+              type="button"
+              onClick={handleStop}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/50 text-rose-200 font-semibold text-xs cursor-pointer"
+            >
+              <Square className="w-3.5 h-3.5" /> Stop
+            </button>
+            <a
+              href="/api/export"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#141c2c] hover:bg-[#1b263b] border border-[#233047] text-[#e6edf7] font-semibold text-xs"
+            >
+              <Download className="w-3.5 h-3.5" /> Export Qualified .zip
+            </a>
+          </div>
         </div>
-      </aside>
-      {mobileOpen && <button aria-label="Close navigation" className="mobile-backdrop" onClick={() => setMobileOpen(false)} />}
-      <div className="work-area">
-        <header className="topbar">
-          <button className="mobile-menu icon-button" aria-label="Open navigation" onClick={() => setMobileOpen(true)}><Menu size={19} /></button>
-          <div className="crumb"><span>Factory</span><span className="crumb-slash">/</span><strong>{current?.label ?? 'Workspace'}</strong></div>
-          <div className="topbar-right"><span className="system-status"><i /> SYSTEM READY</span><span className="topbar-divider" /><span className="topbar-date">AUTH NOT CONFIGURED</span></div>
-        </header>
-        <main className="main-content">{children}</main>
-        <footer className="app-footer"><span>BENCHMARK FACTORY <b>·</b> REVIEW CONSOLE</span><span>No sign-in protection · keep private and do not publish yet.</span></footer>
-      </div>
+
+        {/* 11-METRIC SUMMARY HEADER */}
+        <div className="max-w-[1480px] mx-auto mt-3 grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-11 gap-2">
+          {[
+            ['Batch', batch ? batch.batch_name : 'No Batch'],
+            ['Runtime', formatDuration(batch?.elapsed_sec ?? 0)],
+            ['Candidates', `${stats?.total_tasks ?? 0} / ${batch?.generate_candidates ?? genCandidates}`],
+            ['Active', String(stats?.active_count ?? 0)],
+            ['Qualified', `${stats?.qualified_count ?? 0} / ${stats?.target_batch_size ?? targetQualified}`],
+            ['Retired', String(stats?.retired_count ?? 0)],
+            ['Waiting', String(stats?.waiting_count ?? 0)],
+            ['API Tokens', Number(batch?.tokens_used ?? 0).toLocaleString()],
+            ['Est. Cost', `$${Number(batch?.estimated_cost_usd ?? 0).toFixed(2)}`],
+            ['Disk Usage', formatBytes(statusData?.disk_usage_bytes ?? 0)],
+            ['Workers', `D:${pools.design} B:${pools.builder} C:${pools.calibration}`],
+          ].map(([label, val]) => (
+            <div key={label} className="bg-[#0e1420] border border-[#233047] rounded px-2.5 py-1.5">
+              <div className="text-[10px] uppercase tracking-wider text-[#8b9bb4]">{label}</div>
+              <div className="font-mono text-xs font-bold truncate mt-0.5">{val}</div>
+            </div>
+          ))}
+        </div>
+      </header>
+
+      <main className="max-w-[1480px] mx-auto px-5 py-5 pb-16">
+        {/* NAV TABS */}
+        <div className="flex flex-wrap gap-2 border-b border-[#233047] pb-3 mb-5">
+          {(
+            [
+              ['autopilot', 'Autopilot & Funnel Board', Zap],
+              ['inspector', 'Candidate Inspector (14 Views)', FileCode2],
+              ['memory', 'Learning Memory & Interventions', BookOpen],
+              ['settings', 'Models & Env Settings', Settings2],
+            ] as const
+          ).map(([key, label, Icon]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setTab(key)}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border text-xs font-semibold cursor-pointer ${
+                tab === key
+                  ? 'bg-blue-500/20 border-blue-500 text-white'
+                  : 'bg-[#0e1420] border-[#233047] text-[#8b9bb4] hover:text-white'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" /> {label}
+            </button>
+          ))}
+        </div>
+
+        {/* KEY WARNING IF UNCONFIGURED */}
+        {statusData && !statusData.settings?.has_openai_api_key && (
+          <div className="mb-4 p-3 rounded-lg border border-amber-500/40 bg-amber-500/10 flex flex-wrap items-center justify-between gap-3">
+            <span className="text-amber-200 text-xs">
+              Configure <strong>OPENAI_API_KEY</strong> in Models &amp; Env Settings before clicking{' '}
+              <strong>Start 24/7 Autopilot</strong>.
+            </span>
+            <button
+              type="button"
+              onClick={() => setTab('settings')}
+              className="px-3 py-1 rounded bg-amber-500 text-black font-bold text-xs cursor-pointer"
+            >
+              Configure API Key
+            </button>
+          </div>
+        )}
+
+        {/* TAB 1: ONE-CLICK WORKFLOW & STAGE FUNNEL */}
+        {tab === 'autopilot' && (
+          <div className="space-y-4">
+            <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <h2 className="font-bold text-sm">One-Click 24/7 Autopilot Batch Configurator</h2>
+                <span className="font-mono text-xs text-[#8b9bb4]">
+                  {worker?.current_action || 'Idle'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">Domain</label>
+                  <select
+                    value={domain}
+                    onChange={(e) => setDomain(e.target.value)}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs"
+                  >
+                    {['Mixed', 'Security', 'Systems', 'Algorithms', 'Scientific', 'Data', 'Web'].map((d) => (
+                      <option key={d} value={d}>
+                        {d}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Generate Candidates
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={200}
+                    value={genCandidates}
+                    onChange={(e) => setGenCandidates(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Final Qualified Tasks
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={targetQualified}
+                    onChange={(e) => setTargetQualified(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Max Revisions/Task
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={25}
+                    value={maxRevisions}
+                    onChange={(e) => setMaxRevisions(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Design Workers
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={16}
+                    value={designWorkers}
+                    onChange={(e) => setDesignWorkers(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Concurrent Builders
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    value={builders}
+                    onChange={(e) => setBuilders(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Calibration Workers
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={12}
+                    value={calibWorkers}
+                    onChange={(e) => setCalibWorkers(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Perf Graders
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={4}
+                    value={perfGraders}
+                    onChange={(e) => setPerfGraders(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Max Runtime (Hrs)
+                  </label>
+                  <input
+                    type="number"
+                    step={0.5}
+                    value={maxHours}
+                    onChange={(e) => setMaxHours(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Max Token Budget
+                  </label>
+                  <input
+                    type="number"
+                    step={50000}
+                    value={maxTokens}
+                    onChange={(e) => setMaxTokens(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Max API Budget ($)
+                  </label>
+                  <input
+                    type="number"
+                    step={1}
+                    value={maxCost}
+                    onChange={(e) => setMaxCost(Number(e.target.value))}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">Repository</label>
+                  <input
+                    type="text"
+                    value={repoName}
+                    onChange={(e) => setRepoName(e.target.value)}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">Model Profile</label>
+                  <input
+                    type="text"
+                    value={modelProfile}
+                    onChange={(e) => setModelProfile(e.target.value)}
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">
+                    Custom Grade Cmd
+                  </label>
+                  <input
+                    type="text"
+                    value={customGradeCmd}
+                    onChange={(e) => setCustomGradeCmd(e.target.value)}
+                    placeholder="Optional (default harbor)"
+                    className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-2 mt-4">
+                <button
+                  type="button"
+                  onClick={handleStartBatch}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-md bg-emerald-500 hover:bg-emerald-400 text-[#052318] font-bold text-xs cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5" /> Start 24/7 Autopilot
+                </button>
+                <button
+                  type="button"
+                  onClick={handleRunOne}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs cursor-pointer"
+                >
+                  Run Single Task
+                </button>
+                <button
+                  type="button"
+                  onClick={handleResume}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-amber-500/15 border border-amber-500/50 text-amber-200 font-semibold text-xs cursor-pointer"
+                >
+                  Resume Interrupted Batch
+                </button>
+              </div>
+            </section>
+
+            {/* STAGE FUNNEL BOARD */}
+            <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                <h2 className="font-bold text-sm">
+                  Mining Funnel &amp; Candidate Leaderboard (14-Factor Live Ranking)
+                </h2>
+                <span className="text-xs text-[#8b9bb4]">
+                  Click a candidate to open all 14 views or its Retirement Dossier
+                </span>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5 mb-3">
+                {STAGES.map((stg) => {
+                  const cnt =
+                    stg === 'ALL'
+                      ? stats?.total_tasks ?? 0
+                      : stats?.stage_counts?.[stg] ?? 0;
+                  return (
+                    <button
+                      key={stg}
+                      type="button"
+                      onClick={() => setStageFilter(stg)}
+                      className={`px-2.5 py-1 rounded font-mono text-xs border cursor-pointer ${
+                        stageFilter === stg
+                          ? 'bg-blue-500/20 border-blue-500 text-white font-bold'
+                          : 'bg-[#141c2c] border-[#233047] text-[#8b9bb4]'
+                      }`}
+                    >
+                      {stg} ({cnt})
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#233047] text-[#8b9bb4] uppercase text-[11px]">
+                      <th className="py-2 px-2">Rank / Score</th>
+                      <th className="py-2 px-2">Candidate</th>
+                      <th className="py-2 px-2">Domain</th>
+                      <th className="py-2 px-2">Stage</th>
+                      <th className="py-2 px-2">Step</th>
+                      <th className="py-2 px-2">Rev</th>
+                      <th className="py-2 px-2">Oracle / NOP</th>
+                      <th className="py-2 px-2">Mutants</th>
+                      <th className="py-2 px-2">Blind</th>
+                      <th className="py-2 px-2">Critic</th>
+                      <th className="py-2 px-2">Cost</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredTasks.length === 0 ? (
+                      <tr>
+                        <td colSpan={11} className="py-6 text-center text-[#8b9bb4]">
+                          No candidates in this stage yet. Click Start 24/7 Autopilot above.
+                        </td>
+                      </tr>
+                    ) : (
+                      filteredTasks.map((t, i) => (
+                        <tr
+                          key={t.task_id}
+                          onClick={() => {
+                            setSelectedTaskId(t.task_id);
+                            setTab('inspector');
+                          }}
+                          className="border-b border-[#233047]/60 hover:bg-blue-500/10 cursor-pointer"
+                        >
+                          <td className="py-2 px-2 font-mono">
+                            #{i + 1} ({Number(t.ranking_score || 0).toFixed(1)})
+                          </td>
+                          <td className="py-2 px-2 font-mono font-semibold">{t.task_name}</td>
+                          <td className="py-2 px-2">{t.domain}</td>
+                          <td className="py-2 px-2">
+                            <span
+                              className={`px-2 py-0.5 rounded border text-[11px] font-mono font-bold ${stageBadgeClass(
+                                t.stage,
+                              )}`}
+                            >
+                              {t.stage}
+                            </span>
+                          </td>
+                          <td className="py-2 px-2 font-mono">{t.current_step}/20</td>
+                          <td className="py-2 px-2 font-mono">v{t.version}</td>
+                          <td className="py-2 px-2 font-mono">
+                            {t.oracle_reward ?? '-'} / {t.nop_reward ?? '-'}
+                          </td>
+                          <td className="py-2 px-2 font-mono">
+                            {t.mutation_killed}/{t.mutation_total}
+                          </td>
+                          <td className="py-2 px-2 font-mono">{t.blind_pass_count}/5</td>
+                          <td className="py-2 px-2 font-mono">
+                            {Number(t.solve_rate_critic || 0).toFixed(2)}
+                          </td>
+                          <td className="py-2 px-2 font-mono">
+                            ${Number(t.estimated_cost_usd || 0).toFixed(3)}
+                          </td>
+                        </tr>
+                      ))
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            {/* WORKER TREE & LIVE CONSOLE */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+                <h2 className="font-bold text-sm mb-3 flex items-center gap-2">
+                  <GitBranch className="w-4 h-4 text-blue-400" /> Controller Worker Tree
+                </h2>
+                <div className="max-h-72 overflow-y-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-[#233047] text-[#8b9bb4] uppercase text-[11px]">
+                        <th className="py-1.5 px-2">Pool / Slot</th>
+                        <th className="py-1.5 px-2">Role</th>
+                        <th className="py-1.5 px-2">Status</th>
+                        <th className="py-1.5 px-2">Detail</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(worker?.worker_jobs ?? []).slice(0, 20).map((j) => (
+                        <tr key={j.job_id} className="border-b border-[#233047]/50">
+                          <td className="py-1.5 px-2 font-mono">
+                            {j.worker_pool}/{j.worker_slot}
+                          </td>
+                          <td className="py-1.5 px-2">{j.role}</td>
+                          <td className="py-1.5 px-2 font-mono">{j.status}</td>
+                          <td className="py-1.5 px-2 text-[#8b9bb4]">{j.detail}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+                <h2 className="font-bold text-sm mb-3 flex items-center gap-2">
+                  <Activity className="w-4 h-4 text-emerald-400" /> Live Factory Console
+                </h2>
+                <div className="bg-[#04070c] border border-[#233047] rounded p-3 font-mono text-[11.5px] h-72 overflow-y-auto space-y-1">
+                  {(statusData?.activity_logs ?? []).map((l) => (
+                    <div
+                      key={l.log_id}
+                      className={
+                        l.level === 'SUCCESS'
+                          ? 'text-emerald-400'
+                          : l.level === 'WARN'
+                            ? 'text-amber-300'
+                            : l.level === 'ERROR'
+                              ? 'text-rose-400'
+                              : 'text-slate-300'
+                      }
+                    >
+                      {l.message}
+                    </div>
+                  ))}
+                </div>
+              </section>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: CANDIDATE INSPECTOR (ALL 14 VIEWS + RETIREMENT DOSSIER) */}
+        {tab === 'inspector' && (
+          <div className="space-y-4">
+            <div className="bg-[#0e1420] border border-[#233047] rounded-lg p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="font-bold text-sm">
+                {detail ? `${detail.task.task_name} · v${detail.task.version} (${detail.task.stage})` : 'Select a candidate'}
+              </div>
+              <select
+                value={selectedTaskId}
+                onChange={(e) => setSelectedTaskId(e.target.value)}
+                className="bg-[#141c2c] border border-[#233047] rounded px-3 py-1.5 text-xs font-mono"
+              >
+                <option value="">Choose candidate...</option>
+                {(statusData?.tasks ?? []).map((t) => (
+                  <option key={t.task_id} value={t.task_id}>
+                    #{Number(t.ranking_score || 0).toFixed(1)} · {t.task_name} ({t.stage})
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {detail && (
+              <>
+                {(detail.task.stage === 'RETIRED' || Boolean(detail.retirement_dossier?.reason)) && (
+                  <div className="bg-rose-500/10 border border-rose-500/40 rounded-lg p-4">
+                    <h3 className="font-bold text-rose-300 mb-2">Retirement Dossier</h3>
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-xs">
+                      <div className="bg-[#0e1420] p-2.5 rounded border border-[#233047]">
+                        <div className="text-[#8b9bb4] uppercase text-[10px]">Reason</div>
+                        <div>{String(detail.retirement_dossier.reason || detail.task.reject_reason || '-')}</div>
+                      </div>
+                      <div className="bg-[#0e1420] p-2.5 rounded border border-[#233047]">
+                        <div className="text-[#8b9bb4] uppercase text-[10px]">Calibration Evidence</div>
+                        <div>{String(detail.retirement_dossier.calibration_evidence || '-')}</div>
+                      </div>
+                      <div className="bg-[#0e1420] p-2.5 rounded border border-[#233047]">
+                        <div className="text-[#8b9bb4] uppercase text-[10px]">Lessons Learned</div>
+                        <div>{String(detail.retirement_dossier.lessons_learned || '-')}</div>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+                  <h3 className="font-bold text-sm mb-3">1. 20-Step Lifecycle Progress</h3>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-5 gap-2">
+                    {detail.steps_catalog.map((s) => (
+                      <div
+                        key={s.step}
+                        className={`p-2 rounded border text-xs ${
+                          s.step < detail.task.current_step || detail.task.stage === 'QUALIFIED'
+                            ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
+                            : s.step === detail.task.current_step
+                              ? 'bg-blue-500/20 border-blue-500 text-white'
+                              : 'bg-[#141c2c] border-[#233047] text-[#8b9bb4]'
+                        }`}
+                      >
+                        {s.step}. {s.label}
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+                    <h3 className="font-bold text-sm mb-2">5-8. Gates, Mutations, Blind 1-5 &amp; Critic-Fixer</h3>
+                    <div className="font-mono text-xs space-y-1">
+                      <div>Oracle: {String(detail.oracle_run?.run_status || 'Pending')}</div>
+                      <div>NOP: {String(detail.nop_run?.run_status || 'Pending')}</div>
+                      {detail.blind_scoreboard.map((b) => (
+                        <div key={String(b.slot)}>
+                          {String(b.slot)} | {String(b.model_name)} | {String(b.run_status)} | patch={String(b.patch_lines)}/100
+                        </div>
+                      ))}
+                      {detail.mutation_results.map((m, idx) => (
+                        <div key={idx}>
+                          Mutant {String(m.name)}: {m.killed ? 'KILLED' : 'SURVIVED'}
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+
+                  <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+                    <h3 className="font-bold text-sm mb-2">9-12. 14-Factor Breakdown &amp; Frozen Hashes</h3>
+                    <div className="font-mono text-xs space-y-1 max-h-56 overflow-y-auto">
+                      {Object.entries(detail.ranking_breakdown || {}).map(([k, v]) => (
+                        <div key={k}>
+                          {k}: {String(v)}
+                        </div>
+                      ))}
+                      {Object.entries(detail.frozen_hashes || {}).map(([k, v]) => (
+                        <div key={k} className="text-[#8b9bb4]">
+                          {k}: {String(v).slice(0, 24)}...
+                        </div>
+                      ))}
+                    </div>
+                  </section>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+                    <h3 className="font-bold text-sm mb-2">13-14. Package Files &amp; Git Links</h3>
+                    <div className="text-xs font-mono mb-2 text-[#8b9bb4]">
+                      Branch: {detail.task.branch_name || '-'} · Commit: {detail.task.commit_sha || '-'}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {detail.package_files.map((f) => (
+                        <button
+                          key={f.path}
+                          type="button"
+                          onClick={async () => {
+                            const r = await fetch(
+                              `/api/candidates/${encodeURIComponent(detail.task.task_id)}/file?path=${encodeURIComponent(
+                                f.path,
+                              )}`,
+                            );
+                            if (r.ok) {
+                              setFilePreview((await r.json()) as { path: string; content: string });
+                            }
+                          }}
+                          className="px-2.5 py-1 rounded bg-[#141c2c] border border-[#233047] text-xs font-mono cursor-pointer hover:border-blue-500"
+                        >
+                          {f.path} ({formatBytes(f.bytes)})
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+                  <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+                    <h3 className="font-bold text-sm mb-2">{filePreview.path}</h3>
+                    <pre className="bg-[#04070c] border border-[#233047] rounded p-3 font-mono text-[11px] max-h-64 overflow-auto">
+                      {filePreview.content}
+                    </pre>
+                  </section>
+                </div>
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 3: LEARNING MEMORY */}
+        {tab === 'memory' && (
+          <div className="space-y-4">
+            <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+              <h2 className="font-bold text-sm mb-3">Symptom &rarr; Intervention &rarr; Outcome Ledger</h2>
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#233047] text-[#8b9bb4] uppercase text-[11px]">
+                    <th className="py-2 px-2">Task / Ver</th>
+                    <th className="py-2 px-2">Symptom</th>
+                    <th className="py-2 px-2">Intervention</th>
+                    <th className="py-2 px-2">Outcome</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(statusData?.interventions ?? []).map((iv) => (
+                    <tr key={iv.intervention_id} className="border-b border-[#233047]/60">
+                      <td className="py-2 px-2 font-mono">
+                        {iv.task_id.slice(0, 10)} v{iv.version_from}-&gt;{iv.version_to}
+                      </td>
+                      <td className="py-2 px-2">{iv.symptom}</td>
+                      <td className="py-2 px-2">{iv.intervention_summary}</td>
+                      <td className="py-2 px-2 font-mono">{iv.outcome}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+
+            <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+              <h2 className="font-bold text-sm mb-3">Promoted Structural Hardening Patterns</h2>
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#233047] text-[#8b9bb4] uppercase text-[11px]">
+                    <th className="py-2 px-2">Category</th>
+                    <th className="py-2 px-2">Pattern</th>
+                    <th className="py-2 px-2">Rule Prompt</th>
+                    <th className="py-2 px-2">Triggered</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(statusData?.learned_patterns ?? []).map((p) => (
+                    <tr key={p.pattern_id} className="border-b border-[#233047]/60">
+                      <td className="py-2 px-2 font-mono">{p.category}</td>
+                      <td className="py-2 px-2">{p.pattern_description}</td>
+                      <td className="py-2 px-2">{p.rule_prompt}</td>
+                      <td className="py-2 px-2 font-mono">{p.times_triggered}x</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </section>
+          </div>
+        )}
+
+        {/* TAB 4: MODELS & ENV SETTINGS */}
+        {tab === 'settings' && (
+          <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-5">
+            <h2 className="font-bold text-sm mb-4">OpenAI-Compatible Endpoints, Models &amp; .env Configuration</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">OPENAI_BASE_URL</label>
+                <input
+                  type="text"
+                  value={baseUrl}
+                  onChange={(e) => setBaseUrl(e.target.value)}
+                  className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">OPENAI_API_KEY</label>
+                <input
+                  type="password"
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                  placeholder={statusData?.settings?.openai_api_key_masked || 'sk-...'}
+                  className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">DESIGN_MODEL</label>
+                <input
+                  type="text"
+                  value={designModel}
+                  onChange={(e) => setDesignModel(e.target.value)}
+                  className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">MAIN_MODEL</label>
+                <input
+                  type="text"
+                  value={mainModel}
+                  onChange={(e) => setMainModel(e.target.value)}
+                  className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">TEST_AGENT_MODEL</label>
+                <input
+                  type="text"
+                  value={testModel}
+                  onChange={(e) => setTestModel(e.target.value)}
+                  className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">BLIND_SOLVER_MODELS</label>
+                <input
+                  type="text"
+                  value={blindModels}
+                  onChange={(e) => setBlindModels(e.target.value)}
+                  className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">PROXY_MODELS</label>
+                <input
+                  type="text"
+                  value={proxyModels}
+                  onChange={(e) => setProxyModels(e.target.value)}
+                  className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs"
+                />
+              </div>
+              <div className="flex flex-col gap-2 pt-3 text-xs">
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={autoPkg} onChange={(e) => setAutoPkg(e.target.checked)} />
+                  Auto Package Harbor Directory
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={autoZip} onChange={(e) => setAutoZip(e.target.checked)} />
+                  Auto Create ZIP Bundles
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer">
+                  <input type="checkbox" checked={autoPush} onChange={(e) => setAutoPush(e.target.checked)} />
+                  Auto Git Push Qualified Branches
+                </label>
+              </div>
+            </div>
+            <div className="mt-4 flex items-center gap-3">
+              <button
+                type="button"
+                onClick={handleSaveSettings}
+                className="px-4 py-2 rounded-md bg-blue-600 hover:bg-blue-500 text-white font-semibold text-xs cursor-pointer"
+              >
+                Save .env Settings
+              </button>
+              <span className="font-mono text-xs text-[#8b9bb4]">
+                {statusData?.settings?.has_openai_api_key
+                  ? `API Key active (${statusData.settings.openai_api_key_masked})`
+                  : 'OPENAI_API_KEY not configured yet'}
+              </span>
+            </div>
+          </section>
+        )}
+      </main>
+
+      {toast && (
+        <div
+          className={`fixed right-5 bottom-5 z-50 px-4 py-2.5 rounded-md border text-xs font-semibold shadow-lg ${
+            toast.isError
+              ? 'bg-[#1c1014] border-rose-500 text-rose-200'
+              : 'bg-[#0e1420] border-blue-500 text-white'
+          }`}
+        >
+          {toast.msg}
+        </div>
+      )}
     </div>
   );
 }
-
-function PageHeading({ eyebrow, title, description, action }: { eyebrow: string; title: string; description: string; action?: ReactNode }) {
-  return <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{title}</h1><p>{description}</p></div>{action && <div className="heading-action">{action}</div>}</div>;
-}
-function Button({ children, onClick, variant = 'primary', disabled, type = 'button', testId }: { children: ReactNode; onClick?: () => void; variant?: 'primary'|'secondary'|'quiet'|'danger'; disabled?: boolean; type?: 'button'|'submit'; testId?: string }) {
-  return <button type={type} data-testid={testId} className={`button button-${variant}`} onClick={onClick} disabled={disabled}>{children}</button>;
-}
-function QueryError({ retry, message = 'We could not load this view.' }: { retry: () => void; message?: string }) {
-  return <div className="empty-state error-state"><div className="empty-icon"><CircleHelp size={21} /></div><strong>Connection interrupted</strong><p>{message}</p><Button variant="secondary" onClick={retry}><RefreshCw size={14} /> Try again</Button></div>;
-}
-function SkeletonRows({ count = 4 }: { count?: number }) {
-  return <div className="skeleton-list" aria-label="Loading"><span className="sr-only">Loading records</span>{Array.from({ length: count }, (_, i) => <div className="skeleton-row" key={i}><i /><span /><b /></div>)}</div>;
-}
-function StatusPill({ status }: { status: string }) {
-  const title = status === 'needs_review' ? 'Needs review' : status[0].toUpperCase() + status.slice(1);
-  return <span className={`status-pill status-${status}`}><i />{title}</span>;
-}
-function formatDate(value?: string | null) {
-  if (!value) return 'Not scanned yet';
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return value;
-  return new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' }).format(date);
-}
-function shortCommit(value: string) { return value.slice(0, 8); }
-
-function OverviewPage() {
-  const queryClient = useQueryClient();
-  const overview = useGetFactoryOverview();
-  const repositories = useListFactoryRepositories();
-  const settings = useGetFactorySettings();
-  const scan = useScanFactoryRepositories();
-  const [scanMessage, setScanMessage] = useState('');
-  const refresh = () => { void overview.refetch(); void repositories.refetch(); };
-  const runScan = () => scan.mutate(undefined, { onSuccess: (result) => {
-    setScanMessage(`${result.candidatesAdded} new candidate${result.candidatesAdded === 1 ? '' : 's'} · ${result.commitsInspected} commits inspected`);
-    void queryClient.invalidateQueries({ queryKey: getGetFactoryOverviewQueryKey() });
-    void queryClient.invalidateQueries({ queryKey: getListFactoryRepositoriesQueryKey() });
-    void queryClient.invalidateQueries({ queryKey: getListFactoryTasksQueryKey() });
-  } });
-  const data = overview.data;
-  return <div className="page-enter">
-    <PageHeading eyebrow="CONTROL ROOM / 01" title="Overview" description="A traceable view of mined commits, waiting for a human decision." action={<Button onClick={runScan} disabled={scan.isPending || settings.data?.approvedRootConfigured === false} testId="button-scan-repositories">{scan.isPending ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}{scan.isPending ? 'Scanning approved root' : settings.data?.approvedRootConfigured === false ? 'Root not configured' : 'Scan repositories'}</Button>} />
-    {settings.data?.approvedRootConfigured === false && <div className="inline-alert alert-error" role="status"><ShieldCheck size={15} /> Repository scanning is unavailable until the approved root is configured server-side.</div>}
-    {scan.isError && <div className="inline-alert alert-error" role="alert">Scan did not complete. Your repository metadata was not changed. <button onClick={runScan}>Retry scan</button></div>}
-    {scanMessage && <div className="inline-alert alert-success" role="status"><CheckCircle2 size={15} /> Scan complete — {scanMessage}<button aria-label="Dismiss scan summary" onClick={() => setScanMessage('')}><X size={14} /></button></div>}
-    {overview.isLoading ? <><div className="metric-grid">{[0,1,2,3].map((i) => <div className="metric-card skeleton-card" key={i}><i /><b /></div>)}</div><section className="panel"><SkeletonRows /></section></> :
-      overview.isError || !data ? <QueryError retry={refresh} message="Overview data is unavailable. Check the API connection and retry." /> :
-      <>
-        <section className="metric-grid" aria-label="Factory totals">
-          <Metric label="Repositories" value={data.repositoryCount} icon={<FolderGit2 size={17} />} detail="Under approved root" accent="teal" />
-          <Metric label="All candidates" value={data.taskCount} icon={<GitCommitHorizontal size={17} />} detail="Commit-mined records" accent="gold" />
-          <Metric label="Awaiting review" value={data.needsReviewCount} icon={<Clock3 size={17} />} detail="Human decision needed" accent="rust" />
-          <Metric label="Accepted" value={data.acceptedCount} icon={<CheckCircle2 size={17} />} detail={`${data.rejectedCount} rejected`} accent="blue" />
-        </section>
-        <div className="overview-columns">
-          <section className="panel activity-panel">
-            <div className="panel-heading"><div><div className="eyebrow">LATEST INTAKE</div><h2>Recent candidates</h2></div><Link className="text-link" href="/tasks">Review queue <ArrowRight size={14} /></Link></div>
-            {data.recentTasks.length === 0 ? <EmptyState icon={<GitCommitHorizontal size={20} />} title="No candidates in the queue" detail="Scan approved repositories to find substantive commit candidates." /> :
-              <div className="candidate-list">{data.recentTasks.slice(0, 6).map((task) => <TaskRow key={task.id} task={task} compact />)}</div>}
-            <div className="panel-foot"><span><Activity size={14} /> Last repository scan</span><strong>{formatDate(data.lastScanAt)}</strong></div>
-          </section>
-          <section className="panel repos-panel">
-            <div className="panel-heading"><div><div className="eyebrow">SCOPE CONTROL</div><h2>Repositories</h2></div><span className="count-tag">{data.repositoryCount} tracked</span></div>
-            {repositories.isLoading ? <SkeletonRows count={3} /> : repositories.isError ? <QueryError retry={() => void repositories.refetch()} message="Repository scope could not be read." /> :
-              repositories.data?.length ? <div className="repo-list">{repositories.data.slice(0,5).map((repo) => <div className="repo-row" key={repo.id} data-testid={`repository-${repo.id}`}><span className="repo-symbol"><FolderGit2 size={16} /></span><div className="repo-info"><strong>{repo.name}</strong><small><code>{repo.relativePath}</code>{repo.branch && <span> · {repo.branch}</span>}</small></div><span className="repo-scan">{repo.lastScannedAt ? formatDate(repo.lastScannedAt) : 'Pending'}</span></div>)}</div> :
-              <EmptyState icon={<FolderGit2 size={20} />} title="No repositories registered" detail="The approved root is configured by the server. No paths can be added here." />}
-            <div className="scope-note"><ShieldCheck size={15} /><span>Source repositories are read-only. Scans only inspect approved paths.</span></div>
-          </section>
-        </div>
-        <div className="assurance-strip"><div className="assurance-mark"><ShieldCheck size={18} /></div><div><strong>Inspection, not execution.</strong><span>Benchmark Factory reads repository history and changed-file metadata. Mined code and agents are never run.</span></div><span className="assurance-code">POLICY / SAFE-01</span></div>
-      </>}
-  </div>;
-}
-function Metric({ label, value, icon, detail, accent }: { label: string; value: number; icon: ReactNode; detail: string; accent: string }) {
-  return <article className={`metric-card metric-${accent}`} data-testid={`metric-${label.toLowerCase().replaceAll(' ', '-')}`}><div className="metric-top"><span>{label}</span><span className="metric-icon">{icon}</span></div><div className="metric-value">{value.toLocaleString()}</div><div className="metric-detail">{detail}</div></article>;
-}
-function EmptyState({ icon, title, detail, children }: { icon: ReactNode; title: string; detail: string; children?: ReactNode }) {
-  return <div className="empty-state"><div className="empty-icon">{icon}</div><strong>{title}</strong><p>{detail}</p>{children}</div>;
-}
-function TaskRow({ task, compact = false, selected, onSelect }: { task: FactoryTask; compact?: boolean; selected?: boolean; onSelect?: (id: string, checked: boolean) => void }) {
-  return <article className={`task-row ${compact ? 'task-row-compact' : ''}`} data-testid={`candidate-${task.id}`}>
-    {!compact && onSelect && <input className="task-checkbox" type="checkbox" aria-label={`Select ${task.title}`} checked={Boolean(selected)} onChange={(event) => onSelect(task.id, event.target.checked)} data-testid={`select-candidate-${task.id}`} />}
-    <span className="task-glyph"><GitCommitHorizontal size={17} /></span>
-    <div className="task-main"><div className="task-title-line"><strong>{task.title}</strong><StatusPill status={task.status} /></div><div className="task-meta"><span>{task.repositoryName}</span><span className="meta-separator">/</span><code>{shortCommit(task.fixCommit)}</code><span className="meta-separator">·</span><span>{formatDate(task.createdAt)}</span></div>
-      {!compact && <div className="task-facts"><span><FileCode2 size={13} /> {task.codeFileCount} code files</span><span>{task.changedLines} lines changed</span><span className={task.testFilesChanged ? 'fact-positive' : ''}>{task.testFilesChanged ? <Check size={12} /> : <X size={12} />} Tests {task.testFilesChanged ? 'changed' : 'not changed'}</span></div>}
-    </div>
-    <div className="commit-pair"><span>BASE <code>{shortCommit(task.baseCommit)}</code></span><span>FIX <code>{shortCommit(task.fixCommit)}</code></span></div>
-    {compact && <ArrowRight className="row-arrow" size={15} />}
-  </article>;
-}
-
-function TasksPage() {
-  const queryClient = useQueryClient();
-  const [filter, setFilter] = useState<'all'|TaskStatus>('needs_review');
-  const [selected, setSelected] = useState<string[]>([]);
-  const [activeTask, setActiveTask] = useState<string | null>(null);
-  const [reviewNote, setReviewNote] = useState('');
-  const [search, setSearch] = useState('');
-  const params = useMemo(() => filter === 'all' ? undefined : { status: filter }, [filter]);
-  const tasks = useListFactoryTasks(params);
-  const review = useReviewFactoryTask();
-  const exportMutation = useExportFactoryCandidates();
-  const taskList = (tasks.data ?? []).filter((task) => `${task.title} ${task.repositoryName} ${task.fixCommit}`.toLowerCase().includes(search.toLowerCase()));
-  const invalidateTasks = () => {
-    void queryClient.invalidateQueries({ queryKey: getListFactoryTasksQueryKey() });
-    void queryClient.invalidateQueries({ queryKey: getGetFactoryOverviewQueryKey() });
-  };
-  const submitReview = (status: 'accepted'|'rejected') => {
-    if (!activeTask) return;
-    review.mutate({ taskId: activeTask, data: { status, ...(reviewNote.trim() ? { reviewNote: reviewNote.trim() } : {}) } }, {
-      onSuccess: () => { setActiveTask(null); setReviewNote(''); invalidateTasks(); },
-    });
-  };
-  const select = (id: string, checked: boolean) => setSelected((current) => checked ? (current.includes(id) || current.length >= 50 ? current : [...current, id]) : current.filter((item) => item !== id));
-  const acceptedSelected = taskList.filter((task) => selected.includes(task.id) && task.status === 'accepted').map((task) => task.id);
-  const exportAccepted = () => exportMutation.mutate({ data: { taskIds: acceptedSelected } }, { onSuccess: (blob) => {
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement('a'); anchor.href = url; anchor.download = 'benchmark-candidates.tar.gz'; anchor.click();
-    URL.revokeObjectURL(url);
-  } });
-  return <div className="page-enter">
-    <PageHeading eyebrow="CANDIDATE INTAKE / 02" title="Review candidates" description="Inspect commit metadata, then make an explicit accept or reject decision." action={<Button variant="secondary" disabled={acceptedSelected.length === 0 || exportMutation.isPending} onClick={exportAccepted} testId="button-export-candidates">{exportMutation.isPending ? <LoaderCircle className="spin" size={15} /> : <ArrowDownToLine size={15} />}Export accepted {acceptedSelected.length > 0 ? `(${acceptedSelected.length})` : ''}</Button>} />
-    <div className="review-notice"><ShieldCheck size={16} /><span>Acceptance records your review decision only. It does not verify difficulty, execute code, or run an agent.</span></div>
-    {exportMutation.isError && <div className="inline-alert alert-error" role="alert">Export could not be created. Try again after selecting accepted candidates.</div>}
-    <section className="panel queue-panel">
-      <div className="queue-toolbar"><div className="filter-tabs" role="tablist" aria-label="Candidate status">
-        {[['needs_review','Needs review'],['accepted','Accepted'],['rejected','Rejected'],['all','All']].map(([value,label]) => <button key={value} role="tab" aria-selected={filter === value} className={`filter-tab ${filter === value ? 'selected' : ''}`} onClick={() => { setFilter(value as typeof filter); setSelected([]); }} data-testid={`filter-${value}`}>{label}</button>)}
-      </div><label className="search-box"><Search size={15} /><input type="search" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Find candidate or repository" aria-label="Search candidates" data-testid="input-search-candidates" />{search && <button aria-label="Clear search" onClick={() => setSearch('')}><X size={13} /></button>}</label></div>
-      <div className="queue-summary"><span>{tasks.data ? `${taskList.length} candidate${taskList.length === 1 ? '' : 's'}` : 'Candidate records'}</span><span>{filter === 'needs_review' ? 'Awaiting your decision' : 'Repository history metadata'}</span></div>
-      {tasks.isLoading ? <SkeletonRows /> : tasks.isError ? <QueryError retry={() => void tasks.refetch()} message="Candidate records could not be loaded." /> :
-        taskList.length ? <div className="task-list">{taskList.map((task) => <div className="task-card-wrap" key={task.id}><TaskRow task={task} selected={selected.includes(task.id)} onSelect={select} /><div className="task-actions">
-          {task.status === 'needs_review' ? <Button variant="quiet" onClick={() => { setActiveTask(task.id); setReviewNote(''); }} testId={`button-review-${task.id}`}>Review decision <ArrowRight size={13} /></Button> :
-            task.reviewNote && <span className="reviewed-note" title={task.reviewNote}>Note: {task.reviewNote}</span>}
-          {task.status === 'accepted' && <span className="export-hint">Select to export metadata</span>}
-        </div></div>)}</div> : <EmptyState icon={filter === 'needs_review' ? <CheckCircle2 size={20} /> : <Search size={20} />} title={search ? 'No matching candidates' : filter === 'needs_review' ? 'Queue is clear' : `No ${filter === 'all' ? '' : filter + ' '}candidates yet`} detail={search ? 'Try another title, repository, or commit hash.' : 'Candidates appear here after a scan of approved repositories.'} />}
-    </section>
-    <div className="page-footnote"><Database size={14} /><span>Candidate bundles contain accepted metadata records only and download as a gzip tar archive.</span></div>
-    {activeTask && <div className="dialog-scrim" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !review.isPending) setActiveTask(null); }}><section className="review-dialog" role="dialog" aria-modal="true" aria-labelledby="review-title">
-      <div className="dialog-top"><div><div className="eyebrow">OPERATOR DECISION</div><h2 id="review-title">Review candidate</h2></div><button className="icon-button" aria-label="Close review" onClick={() => setActiveTask(null)} disabled={review.isPending}><X size={18} /></button></div>
-      <p className="dialog-copy">Choose a disposition for this mined commit. Your decision is recorded with an optional note.</p>
-      <label className="field-label" htmlFor="review-note">Review note <span>Optional</span></label><textarea id="review-note" maxLength={4000} rows={4} value={reviewNote} onChange={(event) => setReviewNote(event.target.value)} placeholder="Record the reasoning behind this decision…" data-testid="input-review-note" />
-      {review.isError && <p className="field-error" role="alert">Review could not be saved. Please retry.</p>}
-      <div className="dialog-actions"><Button variant="secondary" onClick={() => setActiveTask(null)} disabled={review.isPending}>Cancel</Button><span className="dialog-spacer" /><Button variant="danger" onClick={() => submitReview('rejected')} disabled={review.isPending} testId="button-reject-task">{review.isPending ? <LoaderCircle className="spin" size={14} /> : <XCircle size={15} />}Reject</Button><Button onClick={() => submitReview('accepted')} disabled={review.isPending} testId="button-accept-task">{review.isPending ? <LoaderCircle className="spin" size={14} /> : <CheckCircle2 size={15} />}Accept</Button></div>
-    </section></div>}
-  </div>;
-}
-
-function MemoryPage() {
-  const queryClient = useQueryClient();
-  const diagnostics = useListFactoryDiagnostics();
-  const patterns = useListFactoryPatterns();
-  const tasks = useListFactoryTasks();
-  const createDiagnostic = useCreateFactoryDiagnostic();
-  const createPattern = useCreateFactoryPattern();
-  const [tab, setTab] = useState<'diagnostics'|'patterns'>('diagnostics');
-  const [taskId, setTaskId] = useState('');
-  const [diagCategory, setDiagCategory] = useState<Category>('benchmark_quality');
-  const [summary, setSummary] = useState('');
-  const [patternCategory, setPatternCategory] = useState<Category>('scope');
-  const [description, setDescription] = useState('');
-  const [preventionRule, setPreventionRule] = useState('');
-  const refreshDiagnostics = () => void queryClient.invalidateQueries({ queryKey: getListFactoryDiagnosticsQueryKey() });
-  const submitDiagnostic = (event: FormEvent) => {
-    event.preventDefault();
-    if (!taskId || !summary.trim()) return;
-    createDiagnostic.mutate({ data: { taskId, category: diagCategory, summary: summary.trim() } }, { onSuccess: () => { setSummary(''); refreshDiagnostics(); } });
-  };
-  const submitPattern = (event: FormEvent) => {
-    event.preventDefault();
-    if (!description.trim() || !preventionRule.trim()) return;
-    createPattern.mutate({ data: { category: patternCategory, description: description.trim(), preventionRule: preventionRule.trim() } }, { onSuccess: () => {
-      setDescription(''); setPreventionRule(''); void queryClient.invalidateQueries({ queryKey: getListFactoryPatternsQueryKey() });
-    } });
-  };
-  return <div className="page-enter">
-    <PageHeading eyebrow="MANUAL REVIEW RECORDS / 03" title="Review memory" description="Capture maintainer observations and reusable safeguards. Nothing is learned or applied automatically." />
-    <div className="memory-intro"><div className="memory-seal"><BookOpen size={20} /></div><div><strong>Human-authored reference, never an agent memory.</strong><p>Diagnostics attach a note to a candidate. Patterns preserve guidance for future human reviews.</p></div><span className="assurance-code">MANUAL ONLY</span></div>
-    <div className="memory-tabs" role="tablist" aria-label="Memory record type">
-      <button role="tab" aria-selected={tab === 'diagnostics'} className={tab === 'diagnostics' ? 'active' : ''} onClick={() => setTab('diagnostics')}><Activity size={15} /> Diagnostics <span>{diagnostics.data?.length ?? '—'}</span></button>
-      <button role="tab" aria-selected={tab === 'patterns'} className={tab === 'patterns' ? 'active' : ''} onClick={() => setTab('patterns')}><Sparkles size={15} /> Guidance patterns <span>{patterns.data?.length ?? '—'}</span></button>
-    </div>
-    {tab === 'diagnostics' ? <div className="memory-layout">
-      <section className="panel memory-records"><div className="panel-heading"><div><div className="eyebrow">REVIEW LOG</div><h2>Diagnostics</h2></div><span className="count-tag">{diagnostics.data?.length ?? 0} entries</span></div>
-        {diagnostics.isLoading ? <SkeletonRows /> : diagnostics.isError ? <QueryError retry={() => void diagnostics.refetch()} /> : diagnostics.data?.length ? <div className="memory-list">{diagnostics.data.map((item) => <article className="memory-entry" key={item.id} data-testid={`diagnostic-${item.id}`}><div className="entry-top"><CategoryTag category={item.category} /><time>{formatDate(item.createdAt)}</time></div><p>{item.summary}</p><div className="entry-reference"><GitCommitHorizontal size={13} /> Candidate <code>{shortCommit(item.taskId)}</code></div></article>)}</div> : <EmptyState icon={<Activity size={19} />} title="No diagnostics recorded" detail="Add the first manual observation using the form." />}
-      </section>
-      <form className="panel memory-form" onSubmit={submitDiagnostic}><div className="eyebrow">NEW ENTRY</div><h2>Log a diagnostic</h2><p className="form-intro">Record a specific observation for a candidate under review.</p>
-        <label className="field-label" htmlFor="diagnostic-task">Candidate</label><select id="diagnostic-task" value={taskId} onChange={(event) => setTaskId(event.target.value)} required data-testid="select-diagnostic-task"><option value="">Choose a candidate…</option>{(tasks.data ?? []).map((task) => <option value={task.id} key={task.id}>{task.repositoryName} — {task.title}</option>)}</select>
-        <label className="field-label" htmlFor="diagnostic-category">Category</label><select id="diagnostic-category" value={diagCategory} onChange={(event) => setDiagCategory(event.target.value as Category)} data-testid="select-diagnostic-category">{categories.map((category) => <option key={category} value={category}>{categoryLabel(category)}</option>)}</select>
-        <label className="field-label" htmlFor="diagnostic-summary">Observation</label><textarea id="diagnostic-summary" value={summary} onChange={(event) => setSummary(event.target.value)} maxLength={4000} rows={5} placeholder="What should the maintainer know about this candidate?" required data-testid="input-diagnostic-summary" />
-        {tasks.isError && <p className="field-error">Candidate options could not be loaded.</p>}{createDiagnostic.isError && <p className="field-error" role="alert">Diagnostic could not be saved. Please retry.</p>}
-        <Button type="submit" disabled={createDiagnostic.isPending || !taskId || !summary.trim()} testId="button-save-diagnostic">{createDiagnostic.isPending ? <LoaderCircle className="spin" size={14} /> : <Plus size={15} />}Save diagnostic</Button>
-      </form>
-    </div> : <div className="memory-layout">
-      <section className="panel memory-records"><div className="panel-heading"><div><div className="eyebrow">REUSABLE GUIDANCE</div><h2>Review patterns</h2></div><span className="count-tag">{patterns.data?.length ?? 0} entries</span></div>
-        {patterns.isLoading ? <SkeletonRows /> : patterns.isError ? <QueryError retry={() => void patterns.refetch()} /> : patterns.data?.length ? <div className="memory-list">{patterns.data.map((item) => <article className="pattern-entry" key={item.id} data-testid={`pattern-${item.id}`}><div className="entry-top"><CategoryTag category={item.category} /><time>{formatDate(item.createdAt)}</time></div><h3>{item.description}</h3><div className="prevention-rule"><span>PREVENTION RULE</span><p>{item.preventionRule}</p></div><div className="entry-reference"><SlidersHorizontal size={13} /> Applied {item.timesApplied} times · entered manually</div></article>)}</div> : <EmptyState icon={<BookOpen size={19} />} title="No guidance patterns yet" detail="Add a maintainer-authored rule for future human reviews." />}
-      </section>
-      <form className="panel memory-form" onSubmit={submitPattern}><div className="eyebrow">NEW GUIDANCE</div><h2>Record a pattern</h2><p className="form-intro">Write a practical rule that helps reviewers spot a recurring concern.</p>
-        <label className="field-label" htmlFor="pattern-category">Category</label><select id="pattern-category" value={patternCategory} onChange={(event) => setPatternCategory(event.target.value as Category)} data-testid="select-pattern-category">{categories.map((category) => <option key={category} value={category}>{categoryLabel(category)}</option>)}</select>
-        <label className="field-label" htmlFor="pattern-description">Pattern</label><textarea id="pattern-description" value={description} onChange={(event) => setDescription(event.target.value)} maxLength={2000} rows={3} placeholder="Describe the recurring signal…" required data-testid="input-pattern-description" />
-        <label className="field-label" htmlFor="pattern-rule">Prevention rule</label><textarea id="pattern-rule" value={preventionRule} onChange={(event) => setPreventionRule(event.target.value)} maxLength={4000} rows={4} placeholder="What should a reviewer check or do?" required data-testid="input-pattern-rule" />
-        {createPattern.isError && <p className="field-error" role="alert">Pattern could not be saved. Please retry.</p>}
-        <Button type="submit" disabled={createPattern.isPending || !description.trim() || !preventionRule.trim()} testId="button-save-pattern">{createPattern.isPending ? <LoaderCircle className="spin" size={14} /> : <Plus size={15} />}Save guidance</Button>
-      </form>
-    </div>}
-  </div>;
-}
-function categoryLabel(category: string) { return category.replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase()); }
-function CategoryTag({ category }: { category: string }) { return <span className={`category-tag category-${category}`}>{categoryLabel(category)}</span>; }
-
-function SettingsPage() {
-  const queryClient = useQueryClient();
-  const settings = useGetFactorySettings();
-  const overview = useGetFactoryOverview();
-  const update = useUpdateFactorySettings();
-  const [batchSize, setBatchSize] = useState<number | null>(null);
-  const displayed = batchSize ?? settings.data?.targetBatchSize ?? 20;
-  const save = (event: FormEvent) => {
-    event.preventDefault();
-    update.mutate({ data: { targetBatchSize: displayed } }, { onSuccess: (data) => {
-      setBatchSize(null);
-      queryClient.setQueryData(getGetFactorySettingsQueryKey(), data);
-      void queryClient.invalidateQueries({ queryKey: getGetFactorySettingsQueryKey() });
-    } });
-  };
-  return <div className="page-enter">
-    <PageHeading eyebrow="OPERATOR CONFIGURATION / 04" title="Settings" description="Tune candidate intake and inspect the server-owned repository boundary." />
-    {settings.isLoading ? <div className="settings-grid"><section className="panel"><SkeletonRows count={3} /></section><section className="panel"><SkeletonRows count={2} /></section></div> :
-      settings.isError || !settings.data ? <QueryError retry={() => void settings.refetch()} message="Factory settings could not be read." /> :
-      <div className="settings-grid">
-        <form className="panel settings-card" onSubmit={save}><div className="settings-card-icon"><SlidersHorizontal size={18} /></div><div className="eyebrow">INTAKE CONTROL</div><h2>Target batch size</h2><p>Limit the number of new candidates saved by one scan. This does not change repository scope.</p>
-          <div className="batch-control"><button type="button" aria-label="Decrease batch size" onClick={() => setBatchSize(Math.max(1, displayed - 1))} disabled={displayed <= 1}>−</button><label htmlFor="batch-size" className="sr-only">Target batch size</label><input id="batch-size" type="number" min={1} max={100} value={displayed} onChange={(event) => setBatchSize(Math.min(100, Math.max(1, Number(event.target.value))))} data-testid="input-batch-size" /><button type="button" aria-label="Increase batch size" onClick={() => setBatchSize(Math.min(100, displayed + 1))} disabled={displayed >= 100}>+</button><span>candidates</span></div>
-          <div className="range-labels"><span>1 minimum</span><span>100 maximum</span></div>{update.isError && <p className="field-error" role="alert">Settings were not saved. Please retry.</p>}{update.isSuccess && <p className="save-success"><CheckCircle2 size={14} /> Batch size saved</p>}
-          <Button type="submit" disabled={update.isPending || displayed === settings.data.targetBatchSize} testId="button-save-settings">{update.isPending ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />}Save setting</Button>
-        </form>
-        <section className="panel settings-card scope-settings"><div className="settings-card-icon scope"><ShieldCheck size={18} /></div><div className="eyebrow">SERVER-OWNED BOUNDARY</div><h2>Approved root</h2><p>Repository paths are configured by the server. The console cannot add roots or write into source repositories.</p>
-          <div className={`root-status ${settings.data.approvedRootConfigured ? 'configured' : 'unconfigured'}`}><span className="root-status-dot" /><div><strong>{settings.data.approvedRootConfigured ? 'Approved root configured' : 'Approved root not configured'}</strong><small>{settings.data.approvedRootConfigured ? 'Discovery is limited to this boundary and its direct child folders.' : 'Set BENCHMARK_REPO_ROOT in the server environment to an approved folder.'}</small></div></div>
-          <div className="settings-facts"><div><span>Repositories in scope</span><strong>{settings.data.repositoryCount}</strong></div><div><span>Last scan</span><strong>{formatDate(settings.data.lastScanAt)}</strong></div><div><span>Latest activity</span><strong>{overview.data?.lastScanAt ? formatDate(overview.data.lastScanAt) : 'No scan recorded'}</strong></div></div>
-          <div className="scope-warning"><ShieldCheck size={15} /><span>Read-only source inspection. Mined code is never executed.</span></div>
-          <div className="scope-warning auth-warning"><ShieldCheck size={15} /><span>Authentication is not configured. Production API access is disabled until access control is added.</span></div>
-        </section>
-      </div>}
-  </div>;
-}
-
-function NotFoundPage() {
-  return <div className="page-enter"><div className="not-found"><div className="not-found-code">404 / OUT OF SCOPE</div><h1>This console path is not available.</h1><p>Return to the overview to continue reviewing the factory.</p><Link href="/" className="button button-primary"><ArrowRight size={15} /> Return to overview</Link></div></div>;
-}
-function Router() {
-  return <AppShell><Switch><Route path="/" component={OverviewPage} /><Route path="/tasks" component={TasksPage} /><Route path="/memory" component={MemoryPage} /><Route path="/settings" component={SettingsPage} /><Route component={NotFoundPage} /></Switch></AppShell>;
-}
-function App() {
-  return <QueryClientProvider client={queryClient}><Router /></QueryClientProvider>;
-}
-export default App;

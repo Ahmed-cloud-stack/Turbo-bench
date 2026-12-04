@@ -1,0 +1,1213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>24/7 Autopilot Harbor Benchmark Factory</title>
+  <style>
+    :root {
+      --bg: #070b12;
+      --bg-card: #0e1420;
+      --bg-sub: #141c2c;
+      --border: #233047;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #3b82f6;
+      --accent-soft: rgba(59, 130, 246, 0.14);
+      --green: #10b981;
+      --green-soft: rgba(16, 185, 129, 0.14);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --red: #ef4444;
+      --red-soft: rgba(239, 68, 68, 0.14);
+      --purple: #a855f7;
+      --purple-soft: rgba(168, 85, 247, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(7, 11, 18, 0.96);
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+      padding: 12px 20px;
+    }
+    .topbar-row {
+      max-width: 1480px;
+      margin: 0 auto;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      font-family: var(--mono);
+      background: var(--bg-sub);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .status-pill.live {
+      background: var(--green-soft);
+      border-color: rgba(16, 185, 129, 0.4);
+      color: var(--green);
+    }
+    .metrics-strip {
+      max-width: 1480px;
+      margin: 10px auto 0;
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+      gap: 8px;
+    }
+    .metric-cell {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 9px;
+    }
+    .metric-label {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+    }
+    .metric-val {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 700;
+      margin-top: 2px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .wrap {
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 18px 20px 60px;
+    }
+    .nav-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      margin-bottom: 18px;
+    }
+    .tab-btn {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 8px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .tab-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card-title {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+      gap: 16px;
+    }
+    .grid-form {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 12px;
+    }
+    label {
+      display: block;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 4px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    input, select, textarea {
+      width: 100%;
+      background: var(--bg-sub);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-family: var(--sans);
+      font-size: 13px;
+    }
+    input[type="checkbox"] {
+      width: auto;
+      margin-right: 6px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      padding: 8px 14px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-sub);
+      color: var(--text);
+      font-weight: 600;
+      font-size: 13px;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn:hover { filter: brightness(1.12); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-success {
+      background: var(--green);
+      border-color: var(--green);
+      color: #062118;
+    }
+    .btn-danger {
+      background: var(--red-soft);
+      border-color: var(--red);
+      color: #fecaca;
+    }
+    .btn-amber {
+      background: var(--amber-soft);
+      border-color: var(--amber);
+      color: #fde68a;
+    }
+    .btn-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+    }
+    .stage-strip {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+    .stage-chip {
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-sub);
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      font-family: var(--mono);
+    }
+    .stage-chip.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 12.5px;
+    }
+    th, td {
+      padding: 8px 10px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th {
+      font-size: 11px;
+      text-transform: uppercase;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+    }
+    tr.clickable:hover {
+      background: rgba(59, 130, 246, 0.07);
+      cursor: pointer;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      font-weight: 700;
+      font-family: var(--mono);
+      border: 1px solid transparent;
+    }
+    .st-QUALIFIED { background: var(--green-soft); color: var(--green); border-color: rgba(16,185,129,0.4); }
+    .st-RETIRED { background: var(--red-soft); color: #fca5a5; border-color: rgba(239,68,68,0.35); }
+    .st-HARDENING { background: var(--amber-soft); color: var(--amber); border-color: rgba(245,158,11,0.4); }
+    .st-CALIBRATING, .st-VERIFYING { background: var(--purple-soft); color: #d8b4fe; border-color: rgba(168,85,247,0.4); }
+    .st-DESIGNING, .st-BUILDING, .st-WAITING { background: var(--accent-soft); color: #93c5fd; border-color: rgba(59,130,246,0.35); }
+    .console {
+      background: #04070c;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      max-height: 310px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .log-line { margin-bottom: 3px; }
+    .lvl-SUCCESS { color: var(--green); }
+    .lvl-WARN { color: var(--amber); }
+    .lvl-ERROR { color: #f87171; }
+    .lvl-INFO { color: #cbd5e1; }
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+      gap: 6px;
+    }
+    .step-item {
+      padding: 7px 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-sub);
+      font-size: 11.5px;
+    }
+    .step-item.done { border-color: rgba(16,185,129,0.5); background: var(--green-soft); }
+    .step-item.curr { border-color: var(--accent); background: var(--accent-soft); }
+    .mono { font-family: var(--mono); }
+    .muted { color: var(--muted); }
+    .kv-list {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 8px;
+    }
+    .kv-box {
+      background: var(--bg-sub);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+    .toast {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      background: var(--bg-card);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 6px;
+      font-size: 13px;
+      z-index: 60;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-row">
+      <div class="brand">
+        <span>24/7 Autopilot Harbor Benchmark Factory</span>
+        <span id="workerStatusPill" class="status-pill">IDLE</span>
+      </div>
+      <div class="btn-row">
+        <button id="topStartBtn" class="btn btn-success" type="button">Start 24/7 Autopilot</button>
+        <button id="topResumeBtn" class="btn btn-amber" type="button">Resume Batch</button>
+        <button id="topStopBtn" class="btn btn-danger" type="button">Stop</button>
+        <a id="topExportLink" class="btn" href="/api/export">Export Qualified .zip</a>
+      </div>
+    </div>
+
+    <div class="metrics-strip">
+      <div class="metric-cell"><div class="metric-label">Batch</div><div id="mBatch" class="metric-val">-</div></div>
+      <div class="metric-cell"><div class="metric-label">Runtime</div><div id="mRuntime" class="metric-val">0s</div></div>
+      <div class="metric-cell"><div class="metric-label">Candidates</div><div id="mCandidates" class="metric-val">0 / 20</div></div>
+      <div class="metric-cell"><div class="metric-label">Active</div><div id="mActive" class="metric-val">0</div></div>
+      <div class="metric-cell"><div class="metric-label">Qualified</div><div id="mQualified" class="metric-val">0 / 3</div></div>
+      <div class="metric-cell"><div class="metric-label">Retired</div><div id="mRetired" class="metric-val">0</div></div>
+      <div class="metric-cell"><div class="metric-label">Waiting</div><div id="mWaiting" class="metric-val">0</div></div>
+      <div class="metric-cell"><div class="metric-label">API Tokens</div><div id="mTokens" class="metric-val">0</div></div>
+      <div class="metric-cell"><div class="metric-label">Est. Cost</div><div id="mCost" class="metric-val">$0.00</div></div>
+      <div class="metric-cell"><div class="metric-label">Disk Usage</div><div id="mDisk" class="metric-val">0 MB</div></div>
+      <div class="metric-cell"><div class="metric-label">Active Workers</div><div id="mWorkers" class="metric-val">D:0 B:0 C:0</div></div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <nav class="nav-tabs">
+      <button class="tab-btn active" data-tab="autopilot">Autopilot &amp; Funnel Board</button>
+      <button class="tab-btn" data-tab="inspector">Candidate Inspector (14 Views)</button>
+      <button class="tab-btn" data-tab="memory">Learning Memory &amp; Interventions</button>
+      <button class="tab-btn" data-tab="settings">Models &amp; Env Settings</button>
+    </nav>
+
+    <!-- TAB 1: ONE-CLICK WORKFLOW & STAGE FUNNEL -->
+    <section id="tab-autopilot" class="tab-panel active">
+      <div class="card">
+        <div class="card-title">
+          <span>One-Click 24/7 Autopilot Batch Configurator</span>
+          <span id="controllerActionText" class="mono muted" style="font-size:12px;">Idle</span>
+        </div>
+        <div class="grid-form">
+          <div>
+            <label for="cfgDomain">Domain</label>
+            <select id="cfgDomain">
+              <option value="Mixed">Mixed</option>
+              <option value="Security">Security</option>
+              <option value="Systems">Systems</option>
+              <option value="Algorithms">Algorithms</option>
+              <option value="Scientific">Scientific</option>
+              <option value="Data">Data</option>
+              <option value="Web">Web</option>
+            </select>
+          </div>
+          <div>
+            <label for="cfgGen">Generate Candidates</label>
+            <input id="cfgGen" type="number" min="1" max="200" value="20" />
+          </div>
+          <div>
+            <label for="cfgTarget">Final Qualified Tasks</label>
+            <input id="cfgTarget" type="number" min="1" max="100" value="3" />
+          </div>
+          <div>
+            <label for="cfgMaxRev">Maximum Revisions / Task</label>
+            <input id="cfgMaxRev" type="number" min="1" max="25" value="10" />
+          </div>
+          <div>
+            <label for="cfgDesignW">Concurrent Design Workers</label>
+            <input id="cfgDesignW" type="number" min="1" max="16" value="4" />
+          </div>
+          <div>
+            <label for="cfgBuildW">Concurrent Builders</label>
+            <input id="cfgBuildW" type="number" min="1" max="12" value="2" />
+          </div>
+          <div>
+            <label for="cfgCalibW">Calibration Workers</label>
+            <input id="cfgCalibW" type="number" min="1" max="12" value="3" />
+          </div>
+          <div>
+            <label for="cfgPerfW">Performance Graders</label>
+            <input id="cfgPerfW" type="number" min="1" max="4" value="1" />
+          </div>
+          <div>
+            <label for="cfgMaxHours">Max Runtime (Hours)</label>
+            <input id="cfgMaxHours" type="number" step="0.5" min="0.1" value="24" />
+          </div>
+          <div>
+            <label for="cfgMaxTokens">Max Token Budget</label>
+            <input id="cfgMaxTokens" type="number" step="50000" min="10000" value="5000000" />
+          </div>
+          <div>
+            <label for="cfgMaxCost">Max API Budget ($)</label>
+            <input id="cfgMaxCost" type="number" step="1" min="0.5" value="50" />
+          </div>
+          <div>
+            <label for="cfgRepo">Repository</label>
+            <input id="cfgRepo" type="text" value="harbor-tasks" />
+          </div>
+          <div>
+            <label for="cfgProfile">Model Profile</label>
+            <input id="cfgProfile" type="text" value="gpt-4o-frontier" />
+          </div>
+          <div>
+            <label for="cfgCustomCmd">Custom Grade Command (Optional)</label>
+            <input id="cfgCustomCmd" type="text" placeholder="Leave blank for harbor run" />
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top: 14px;">
+          <button id="launchBatchBtn" class="btn btn-success" type="button">Start 24/7 Autopilot</button>
+          <button id="runOneBtn" class="btn btn-primary" type="button">Run Single Task</button>
+          <button id="resumeBatchBtn" class="btn btn-amber" type="button">Resume Interrupted Batch</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span>Mining Funnel &amp; Candidate Leaderboard (14-Factor Live Ranking)</span>
+          <span class="muted" style="font-size:12px;">Click any candidate row to open the 14-view Inspector / Retirement Dossier</span>
+        </div>
+        <div id="stageStrip" class="stage-strip"></div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Rank / Score</th>
+                <th>Candidate</th>
+                <th>Domain</th>
+                <th>Stage</th>
+                <th>Step</th>
+                <th>Rev</th>
+                <th>Oracle / NOP</th>
+                <th>Mutants</th>
+                <th>Blind</th>
+                <th>Critic</th>
+                <th>Cost</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="candidateTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>Controller Worker Tree</span></div>
+          <div style="overflow-x:auto; max-height:310px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Pool / Slot</th>
+                  <th>Role</th>
+                  <th>Status</th>
+                  <th>Step</th>
+                  <th>Detail</th>
+                </tr>
+              </thead>
+              <tbody id="workerTreeBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>Live Factory Console</span></div>
+          <div id="liveConsole" class="console"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: CANDIDATE DETAIL PAGE (ALL 14 VIEWS + RETIREMENT DOSSIER) -->
+    <section id="tab-inspector" class="tab-panel">
+      <div class="card">
+        <div class="card-title">
+          <span id="inspTitle">Select a candidate from the Funnel Board</span>
+          <div class="btn-row">
+            <select id="inspSelect" style="width:260px;"></select>
+            <a id="inspDownloadZip" class="btn btn-primary" href="#" style="display:none;">Download Task .zip</a>
+          </div>
+        </div>
+        <div id="inspMetaStrip" class="kv-list"></div>
+      </div>
+
+      <div id="inspRetirementCard" class="card" style="display:none; border-color: rgba(239,68,68,0.5);">
+        <div class="card-title" style="color:#fca5a5;"><span>Retirement Dossier</span></div>
+        <div id="inspRetirementBody" class="kv-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title"><span>1. 20-Step Lifecycle Progress</span></div>
+        <div id="inspStepsGrid" class="steps-grid"></div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>2. Candidate Worker Tree &amp; 4. Version History</span></div>
+          <div id="inspWorkerTree" class="console" style="max-height:220px;"></div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>3. Candidate Live Console</span></div>
+          <div id="inspConsole" class="console" style="max-height:220px;"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>5. Oracle / NOP &amp; 6. Mutation Suite Results</span></div>
+          <div id="inspGatesAndMutants"></div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>7. Blind 5-Slot Scoreboard &amp; 8. Proxy / Critic-Fixer Teams</span></div>
+          <div id="inspBlindAndCritic"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>9. Failure Families &amp; 10. 14-Factor Ranking / Convergence / Red-Team</span></div>
+          <div id="inspRankingAndDiags"></div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span>11. Hardening History &amp; 12. Frozen SHA-256 Hashes</span></div>
+          <div id="inspHardeningAndHashes"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span>13. Package Files &amp; 14. Git / Archive Links</span></div>
+          <div id="inspFilesList"></div>
+        </div>
+        <div class="card">
+          <div class="card-title"><span id="inspFileTitle">File Preview</span></div>
+          <div id="inspFileContent" class="console" style="max-height:340px;">Select a package file on the left to inspect its contents.</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: LEARNING MEMORY & SYMPTOM -> INTERVENTION -> OUTCOME -->
+    <section id="tab-memory" class="tab-panel">
+      <div class="card">
+        <div class="card-title"><span>Symptom &rarr; Intervention &rarr; Outcome Ledger</span></div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Task / Ver</th>
+                <th>Symptom</th>
+                <th>Intervention</th>
+                <th>Clusters Added</th>
+                <th>Solve Rate Change</th>
+                <th>Outcome</th>
+              </tr>
+            </thead>
+            <tbody id="interventionsBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title"><span>Promoted Structural Hardening Patterns</span></div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Category</th>
+                <th>Pattern Description</th>
+                <th>Rule Prompt</th>
+                <th>Triggered / Effective</th>
+              </tr>
+            </thead>
+            <tbody id="patternsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: MODELS, ENDPOINTS & ENV SETTINGS -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="card">
+        <div class="card-title"><span>OpenAI-Compatible Endpoints, Models &amp; Packaging Policy (.env)</span></div>
+        <div class="grid-form">
+          <div>
+            <label for="setBaseUrl">OPENAI_BASE_URL</label>
+            <input id="setBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
+          </div>
+          <div>
+            <label for="setApiKey">OPENAI_API_KEY</label>
+            <input id="setApiKey" type="password" placeholder="sk-... (leave unchanged to keep saved key)" />
+          </div>
+          <div>
+            <label for="setDesignModel">DESIGN_MODEL</label>
+            <input id="setDesignModel" type="text" />
+          </div>
+          <div>
+            <label for="setMainModel">MAIN_MODEL</label>
+            <input id="setMainModel" type="text" />
+          </div>
+          <div>
+            <label for="setTestModel">TEST_AGENT_MODEL</label>
+            <input id="setTestModel" type="text" />
+          </div>
+          <div>
+            <label for="setBlindModels">BLIND_SOLVER_MODELS (5 slots)</label>
+            <input id="setBlindModels" type="text" />
+          </div>
+          <div>
+            <label for="setProxyModels">PROXY_MODELS</label>
+            <input id="setProxyModels" type="text" />
+          </div>
+          <div style="display:flex; flex-direction:column; gap:6px; justify-content:center; padding-top:12px;">
+            <label style="text-transform:none; font-size:13px; color:var(--text);">
+              <input id="setAutoPkg" type="checkbox" /> Auto Package Harbor Directory
+            </label>
+            <label style="text-transform:none; font-size:13px; color:var(--text);">
+              <input id="setAutoZip" type="checkbox" /> Auto Create ZIP Bundles
+            </label>
+            <label style="text-transform:none; font-size:13px; color:var(--text);">
+              <input id="setAutoPush" type="checkbox" /> Auto Git Push Qualified Branches
+            </label>
+          </div>
+        </div>
+        <div class="btn-row" style="margin-top:14px;">
+          <button id="saveSettingsBtn" class="btn btn-primary" type="button">Save .env Settings</button>
+          <span id="keyStatusText" class="mono muted" style="font-size:12px;"></span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const STATE = {
+      status: null,
+      stageFilter: "ALL",
+      selectedTaskId: "",
+      settingsLoaded: false,
+    };
+
+    function el(tag, className, text) {
+      const node = document.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined && text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function clearEl(node) {
+      while (node.firstChild) node.removeChild(node.firstChild);
+    }
+
+    function showToast(msg) {
+      const t = document.getElementById("toast");
+      t.textContent = msg;
+      t.style.display = "block";
+      setTimeout(() => { t.style.display = "none"; }, 3200);
+    }
+
+    function formatBytes(bytes) {
+      const b = Number(bytes || 0);
+      if (b < 1024) return b + " B";
+      if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
+      if (b < 1073741824) return (b / 1048576).toFixed(1) + " MB";
+      return (b / 1073741824).toFixed(2) + " GB";
+    }
+
+    function formatDuration(sec) {
+      const s = Math.max(0, Math.floor(Number(sec || 0)));
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      const r = s % 60;
+      if (h > 0) return h + "h " + m + "m";
+      if (m > 0) return m + "m " + r + "s";
+      return r + "s";
+    }
+
+    function switchTab(tabName) {
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === tabName);
+      });
+      document.querySelectorAll(".tab-panel").forEach((p) => {
+        p.classList.toggle("active", p.id === "tab-" + tabName);
+      });
+    }
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    });
+
+    function readLaunchPayload() {
+      return {
+        TARGET_DOMAIN: document.getElementById("cfgDomain").value,
+        GENERATE_CANDIDATES: Number(document.getElementById("cfgGen").value || 20),
+        TARGET_BATCH_SIZE: Number(document.getElementById("cfgTarget").value || 3),
+        MAX_REVISIONS_PER_TASK: Number(document.getElementById("cfgMaxRev").value || 10),
+        CONCURRENT_DESIGN_WORKERS: Number(document.getElementById("cfgDesignW").value || 4),
+        CONCURRENT_BUILDERS: Number(document.getElementById("cfgBuildW").value || 2),
+        CALIBRATION_WORKERS: Number(document.getElementById("cfgCalibW").value || 3),
+        PERFORMANCE_GRADERS: Number(document.getElementById("cfgPerfW").value || 1),
+        MAX_RUNTIME_HOURS: Number(document.getElementById("cfgMaxHours").value || 24),
+        MAX_TOKEN_BUDGET: Number(document.getElementById("cfgMaxTokens").value || 5000000),
+        MAX_COST_USD: Number(document.getElementById("cfgMaxCost").value || 50),
+        REPOSITORY_NAME: document.getElementById("cfgRepo").value || "harbor-tasks",
+        MODEL_PROFILE: document.getElementById("cfgProfile").value || "gpt-4o-frontier",
+        CUSTOM_GRADE_CMD: document.getElementById("cfgCustomCmd").value || "",
+      };
+    }
+
+    async function postJson(url, body) {
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: body ? JSON.stringify(body) : "{}",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.detail || "Request failed (" + res.status + ")");
+      }
+      return data;
+    }
+
+    async function handleStartBatch() {
+      try {
+        await postJson("/api/autopilot/start", readLaunchPayload());
+        showToast("24/7 Autopilot batch started.");
+        await refreshStatus();
+      } catch (e) {
+        showToast("Error: " + e.message);
+      }
+    }
+
+    async function handleRunOne() {
+      try {
+        await postJson("/api/autopilot/run-one", readLaunchPayload());
+        showToast("Started single-task funnel run.");
+        await refreshStatus();
+      } catch (e) {
+        showToast("Error: " + e.message);
+      }
+    }
+
+    async function handleResume() {
+      try {
+        await postJson("/api/autopilot/resume");
+        showToast("Resumed interrupted batch cleanly.");
+        await refreshStatus();
+      } catch (e) {
+        showToast("Error: " + e.message);
+      }
+    }
+
+    async function handleStop() {
+      try {
+        await postJson("/api/autopilot/stop");
+        showToast("Autopilot paused. Progress preserved in SQLite WAL.");
+        await refreshStatus();
+      } catch (e) {
+        showToast("Error: " + e.message);
+      }
+    }
+
+    async function handleSaveSettings() {
+      const payload = {
+        ...readLaunchPayload(),
+        OPENAI_BASE_URL: document.getElementById("setBaseUrl").value,
+        OPENAI_API_KEY: document.getElementById("setApiKey").value,
+        DESIGN_MODEL: document.getElementById("setDesignModel").value,
+        MAIN_MODEL: document.getElementById("setMainModel").value,
+        TEST_AGENT_MODEL: document.getElementById("setTestModel").value,
+        BLIND_SOLVER_MODELS: document.getElementById("setBlindModels").value,
+        PROXY_MODELS: document.getElementById("setProxyModels").value,
+        AUTO_PACKAGE: document.getElementById("setAutoPkg").checked,
+        AUTO_ZIP: document.getElementById("setAutoZip").checked,
+        AUTO_GIT_PUSH: document.getElementById("setAutoPush").checked,
+      };
+      try {
+        const res = await postJson("/api/settings", payload);
+        document.getElementById("setApiKey").value = "";
+        showToast("Saved .env factory settings.");
+        applySettingsToForm(res.settings);
+      } catch (e) {
+        showToast("Save error: " + e.message);
+      }
+    }
+
+    document.getElementById("topStartBtn").addEventListener("click", handleStartBatch);
+    document.getElementById("launchBatchBtn").addEventListener("click", handleStartBatch);
+    document.getElementById("runOneBtn").addEventListener("click", handleRunOne);
+    document.getElementById("topResumeBtn").addEventListener("click", handleResume);
+    document.getElementById("resumeBatchBtn").addEventListener("click", handleResume);
+    document.getElementById("topStopBtn").addEventListener("click", handleStop);
+    document.getElementById("saveSettingsBtn").addEventListener("click", handleSaveSettings);
+    document.getElementById("inspSelect").addEventListener("change", (ev) => {
+      if (ev.target.value) loadCandidateInspector(ev.target.value, false);
+    });
+
+    function applySettingsToForm(s) {
+      if (!s) return;
+      document.getElementById("cfgDomain").value = s.TARGET_DOMAIN || "Mixed";
+      document.getElementById("cfgGen").value = s.GENERATE_CANDIDATES || 20;
+      document.getElementById("cfgTarget").value = s.TARGET_BATCH_SIZE || 3;
+      document.getElementById("cfgMaxRev").value = s.MAX_REVISIONS_PER_TASK || 10;
+      document.getElementById("cfgDesignW").value = s.CONCURRENT_DESIGN_WORKERS || 4;
+      document.getElementById("cfgBuildW").value = s.CONCURRENT_BUILDERS || 2;
+      document.getElementById("cfgCalibW").value = s.CALIBRATION_WORKERS || 3;
+      document.getElementById("cfgPerfW").value = s.PERFORMANCE_GRADERS || 1;
+      document.getElementById("cfgMaxHours").value = s.MAX_RUNTIME_HOURS || 24;
+      document.getElementById("cfgMaxTokens").value = s.MAX_TOKEN_BUDGET || 5000000;
+      document.getElementById("cfgMaxCost").value = s.MAX_COST_USD || 50;
+      document.getElementById("cfgRepo").value = s.REPOSITORY_NAME || "harbor-tasks";
+      document.getElementById("cfgProfile").value = s.MODEL_PROFILE || "gpt-4o-frontier";
+      document.getElementById("cfgCustomCmd").value = s.CUSTOM_GRADE_CMD || "";
+
+      document.getElementById("setBaseUrl").value = s.OPENAI_BASE_URL || "https://api.openai.com/v1";
+      document.getElementById("setDesignModel").value = s.DESIGN_MODEL || "gpt-4o";
+      document.getElementById("setMainModel").value = s.MAIN_MODEL || "gpt-4o";
+      document.getElementById("setTestModel").value = s.TEST_AGENT_MODEL || "gpt-4o";
+      document.getElementById("setBlindModels").value = s.BLIND_SOLVER_MODELS || "";
+      document.getElementById("setProxyModels").value = s.PROXY_MODELS || "";
+      document.getElementById("setAutoPkg").checked = Boolean(s.AUTO_PACKAGE);
+      document.getElementById("setAutoZip").checked = Boolean(s.AUTO_ZIP);
+      document.getElementById("setAutoPush").checked = Boolean(s.AUTO_GIT_PUSH);
+      document.getElementById("keyStatusText").textContent = s.has_openai_api_key
+        ? "API Key configured (" + s.openai_api_key_masked + ")"
+        : "OPENAI_API_KEY not set";
+    }
+
+    function renderStatus(data) {
+      STATE.status = data;
+      if (!STATE.settingsLoaded && data.settings) {
+        applySettingsToForm(data.settings);
+        STATE.settingsLoaded = true;
+      }
+
+      const b = data.batch;
+      const w = data.worker || {};
+      const st = data.stats || {};
+      const sc = st.stage_counts || {};
+      const pools = w.pool_counts || { design: 0, builder: 0, calibration: 0 };
+
+      const pill = document.getElementById("workerStatusPill");
+      pill.textContent = w.status_label || "IDLE";
+      pill.classList.toggle("live", Boolean(w.active));
+      document.getElementById("controllerActionText").textContent = w.current_action || "Idle";
+
+      document.getElementById("mBatch").textContent = b ? b.batch_name : "No Batch";
+      document.getElementById("mRuntime").textContent = formatDuration(b ? b.elapsed_sec : 0);
+      document.getElementById("mCandidates").textContent =
+        (st.total_tasks || 0) + " / " + (b ? b.generate_candidates : 20);
+      document.getElementById("mActive").textContent = String(st.active_count || 0);
+      document.getElementById("mQualified").textContent =
+        (st.qualified_count || 0) + " / " + (st.target_batch_size || 3);
+      document.getElementById("mRetired").textContent = String(st.retired_count || 0);
+      document.getElementById("mWaiting").textContent = String(st.waiting_count || 0);
+      document.getElementById("mTokens").textContent = Number(b ? b.tokens_used : 0).toLocaleString();
+      document.getElementById("mCost").textContent = "$" + Number(b ? b.estimated_cost_usd : 0).toFixed(2);
+      document.getElementById("mDisk").textContent = formatBytes(data.disk_usage_bytes);
+      document.getElementById("mWorkers").textContent =
+        "D:" + pools.design + " B:" + pools.builder + " C:" + pools.calibration;
+
+      // Stage Filter Strip
+      const stages = ["ALL", "DESIGNING", "BUILDING", "VERIFYING", "CALIBRATING", "HARDENING", "QUALIFIED", "RETIRED", "WAITING"];
+      const strip = document.getElementById("stageStrip");
+      clearEl(strip);
+      stages.forEach((stg) => {
+        const count = stg === "ALL" ? (st.total_tasks || 0) : (sc[stg] || 0);
+        const btn = el("button", "stage-chip" + (STATE.stageFilter === stg ? " active" : ""), stg + " (" + count + ")");
+        btn.type = "button";
+        btn.addEventListener("click", () => {
+          STATE.stageFilter = stg;
+          renderStatus(STATE.status);
+        });
+        strip.appendChild(btn);
+      });
+
+      // Candidate Board
+      const tbody = document.getElementById("candidateTableBody");
+      clearEl(tbody);
+      const tasks = (data.tasks || []).filter(
+        (t) => STATE.stageFilter === "ALL" || t.stage === STATE.stageFilter
+      );
+      const inspSelect = document.getElementById("inspSelect");
+      const prevSel = STATE.selectedTaskId || inspSelect.value;
+      clearEl(inspSelect);
+
+      (data.tasks || []).forEach((t) => {
+        const opt = el("option", "", "#" + Number(t.ranking_score || 0).toFixed(1) + " · " + t.task_name + " (" + t.stage + ")");
+        opt.value = t.task_id;
+        inspSelect.appendChild(opt);
+      });
+      if (prevSel && (data.tasks || []).some((t) => t.task_id === prevSel)) {
+        inspSelect.value = prevSel;
+      }
+
+      if (!tasks.length) {
+        const tr = el("tr");
+        const td = el("td", "muted", "No candidates in this stage yet. Click Start 24/7 Autopilot above.");
+        td.colSpan = 12;
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+      } else {
+        tasks.forEach((t, idx) => {
+          const tr = el("tr", "clickable");
+          tr.addEventListener("click", () => loadCandidateInspector(t.task_id, true));
+
+          tr.appendChild(el("td", "mono", "#" + (idx + 1) + " (" + Number(t.ranking_score || 0).toFixed(1) + ")"));
+          tr.appendChild(el("td", "mono", t.task_name));
+          tr.appendChild(el("td", "", t.domain || "-"));
+
+          const tdStg = el("td");
+          tdStg.appendChild(el("span", "badge st-" + (t.stage || "WAITING"), t.stage || "WAITING"));
+          tr.appendChild(tdStg);
+
+          tr.appendChild(el("td", "mono", (t.current_step || 1) + "/20"));
+          tr.appendChild(el("td", "mono", "v" + (t.version || 1)));
+          const onText = (t.oracle_reward === null ? "-" : t.oracle_reward) + " / " + (t.nop_reward === null ? "-" : t.nop_reward);
+          tr.appendChild(el("td", "mono", onText));
+          tr.appendChild(el("td", "mono", (t.mutation_killed || 0) + "/" + (t.mutation_total || 0)));
+          tr.appendChild(el("td", "mono", (t.blind_pass_count || 0) + "/5"));
+          tr.appendChild(el("td", "mono", Number(t.solve_rate_critic || 0).toFixed(2)));
+          tr.appendChild(el("td", "mono", "$" + Number(t.estimated_cost_usd || 0).toFixed(3)));
+
+          const tdAct = el("td");
+          const inspectBtn = el("button", "btn", "Inspect");
+          inspectBtn.type = "button";
+          inspectBtn.style.padding = "4px 8px";
+          inspectBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            loadCandidateInspector(t.task_id, true);
+          });
+          tdAct.appendChild(inspectBtn);
+          tr.appendChild(tdAct);
+          tbody.appendChild(tr);
+        });
+      }
+
+      // Worker Tree
+      const wtBody = document.getElementById("workerTreeBody");
+      clearEl(wtBody);
+      (w.worker_jobs || []).slice(0, 20).forEach((j) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", j.worker_pool + "/" + j.worker_slot));
+        tr.appendChild(el("td", "", j.role));
+        tr.appendChild(el("td", "mono", j.status));
+        tr.appendChild(el("td", "mono", j.step + "/20"));
+        tr.appendChild(el("td", "", j.detail));
+        wtBody.appendChild(tr);
+      });
+
+      // Live Console
+      const con = document.getElementById("liveConsole");
+      clearEl(con);
+      (data.activity_logs || []).forEach((l) => {
+        const div = el("div", "log-line lvl-" + (l.level || "INFO"), l.message);
+        con.appendChild(div);
+      });
+      con.scrollTop = con.scrollHeight;
+
+      // Learning Memory Tab
+      const intBody = document.getElementById("interventionsBody");
+      clearEl(intBody);
+      (data.interventions || []).forEach((iv) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", iv.task_id.slice(0, 10) + " v" + iv.version_from + "->" + iv.version_to));
+        tr.appendChild(el("td", "", iv.symptom));
+        tr.appendChild(el("td", "", iv.intervention_type + ": " + iv.intervention_summary));
+        tr.appendChild(el("td", "mono", iv.clusters_added_json));
+        const bRate = iv.solve_rate_before === null ? "-" : Number(iv.solve_rate_before).toFixed(2);
+        const aRate = iv.solve_rate_after === null ? "pending" : Number(iv.solve_rate_after).toFixed(2);
+        tr.appendChild(el("td", "mono", bRate + " -> " + aRate));
+        tr.appendChild(el("td", "mono", iv.outcome));
+        intBody.appendChild(tr);
+      });
+
+      const patBody = document.getElementById("patternsBody");
+      clearEl(patBody);
+      (data.learned_patterns || []).forEach((p) => {
+        const tr = el("tr");
+        tr.appendChild(el("td", "mono", p.category));
+        tr.appendChild(el("td", "", p.pattern_description));
+        tr.appendChild(el("td", "", p.rule_prompt));
+        tr.appendChild(el("td", "mono", p.times_triggered + "x / " + p.success_count + " eff"));
+        patBody.appendChild(tr);
+      });
+    }
+
+    async function loadCandidateInspector(taskId, switchToTab) {
+      STATE.selectedTaskId = taskId;
+      document.getElementById("inspSelect").value = taskId;
+      if (switchToTab) switchTab("inspector");
+
+      try {
+        const res = await fetch("/api/candidates/" + encodeURIComponent(taskId));
+        if (!res.ok) return;
+        const d = await res.json();
+        renderCandidateInspector(d);
+      } catch (e) {
+        showToast("Failed to load candidate: " + e.message);
+      }
+    }
+
+    function renderCandidateInspector(d) {
+      const t = d.task;
+      document.getElementById("inspTitle").textContent = t.task_name + " · v" + t.version + " (" + t.stage + ")";
+      const zipBtn = document.getElementById("inspDownloadZip");
+      if (t.stage === "QUALIFIED" || t.archive_path) {
+        zipBtn.style.display = "inline-flex";
+        zipBtn.href = "/api/tasks/" + encodeURIComponent(t.task_id) + "/export";
+      } else {
+        zipBtn.style.display = "none";
+      }
+
+      // Summary Strip
+      const strip = document.getElementById("inspMetaStrip");
+      clearEl(strip);
+      [
+        ["Domain", t.domain],
+        ["Stage", t.stage],
+        ["Step", t.current_step + " / 20"],
+        ["Ranking Score", Number(t.ranking_score || 0).toFixed(2) + " / 100"],
+        ["Cost / Tokens", "$" + Number(t.estimated_cost_usd || 0).toFixed(3) + " / " + Number(t.tokens_used || 0).toLocaleString()],
+        ["Git Branch / SHA", (t.branch_name || "-") + " @ " + (t.commit_sha || "-")],
+      ].forEach(([k, v]) => {
+        const box = el("div", "kv-box");
+        box.appendChild(el("div", "metric-label", k));
+        box.appendChild(el("div", "metric-val", v));
+        strip.appendChild(box);
+      });
+
+      // Retirement Dossier
+      const retCard = document.getElementById("inspRetirementCard");
+      const ret = d.retirement_dossier || {};
+      if (t.stage === "RETIRED" || ret.reason) {
+        retCard.style.display = "block";
+        const rb = document.getElementById("inspRetirementBody");
+        clearEl(rb);
+        [
+          ["Reason", ret.reason || t.reject_reason || "-"],
+          ["Last Version", "v" + (ret.last_version || t.version)],
+          ["Calibration Evidence", ret.calibration_evidence || "-"],
+          ["Useful Components", (ret.useful_components || []).join(", ") || "none"],
+          ["Lessons Learned", ret.lessons_learned || "-"],
+        ].forEach(([k, v]) => {
+          const box = el("div", "kv-box");
+          box.appendChild(el("div", "metric-label", k));
+          box.appendChild(el("div", "", v));
+          rb.appendChild(box);
+        });
+      } else {
+        retCard.style.display = "none";
+      }
+
+      // 1. 20 Steps Grid
+      const sg = document.getElementById("inspStepsGrid");
+      clearEl(sg);
+      (d.steps_catalog || []).forEach((s) => {
+        const cls = s.step < t.current_step || t.stage === "QUALIFIED"
+          ? "step-item done"
+          : (s.step === t.current_step ? "step-item curr" : "step-item");
+        sg.appendChild(el("div", cls, s.step + ". " + s.label));
+      });
+
+      // 2 & 4 Worker Tree + Version History
+      const wt = document.getElementById("inspWorkerTree");
+      clearEl(wt);
+      (d.worker_tree || []).forEach((j) => {
+        wt.appendChild(el("div", "log-line", "[" + j.worker_pool + "/" + j.worker_slot + "] " + j.status + " · step " + j.step + " — " + j.detail));
+      });
+
+      // 3 Candidate Console
+      const cc = document.getElementById("inspConsole");
+      clearEl(cc);
+      (d.console_logs || []).forEach((l) => {
+        cc.appendChild(el("div", "log-line lvl-" + (l.level || "INFO"), l.message));
+      });
+
+      // 5 & 6 Oracle, NOP, Mutation Suite
+      const gm = document.getElementById("inspGatesAndMutants");
+      clearEl(gm);
+      const oRun = d.oracle_run;
+      const nRun = d.nop_run;
+      gm.appendChild(el("p", "mono", "Oracle: " + (oRun ? oRun.run_status + " (" + oRun.duration_sec + "s, checks=" + oRun.checks_passed + "/" + (oRun.checks_passed + oRun.checks_failed) + ")" : "Pending")));
+      gm.appendChild(el("p", "mono", "NOP Baseline: " + (nRun ? nRun.run_status + " (family=" + nRun.failure_family + ")" : "Pending")));
+      const muts = d.mutation_results || [];
+      muts.forEach((m) => {
+        gm.appendChild(el("div", "log-line mono", "Mutant " + m.name + " [" + m.defect_focus + "] -> " + (m.killed ? "KILLED" : "SURVIVED")));
+      });
+
+      // 7 & 8 Blind 5-Slot + Critic + Proxy
+      const bc = document.getElementById("inspBlindAndCritic");
+      clearEl(bc);
+      (d.blind_scoreboard || []).forEach((b) => {
+        bc.appendChild(el("div", "log-line mono", b.slot + " | " + b.model_name + " | " + b.run_status + " | patch=" + b.patch_lines + "/100 | " + b.failure_family));
+      });
+      (d.critic_runs || []).forEach((c) => {
+        bc.appendChild(el("div", "log-line mono", "Team " + c.slot + " (" + c.model_name + ") -> " + c.run_status + " | patch=" + c.patch_lines + "/100"));
+      });
+      (d.proxy_results || []).forEach((p) => {
+        bc.appendChild(el("div", "log-line mono", "Proxy " + p.slot + " (" + p.model_name + ") -> reward=" + p.reward + " | patch=" + p.patch_lines));
+      });
+
+      // 9 & 10 14-Factor Breakdown & Diagnostics
+      const rd = document.getElementById("inspRankingAndDiags");
+      clearEl(rd);
+      const brk = d.ranking_breakdown || {};
+      Object.entries(brk).forEach(([k, v]) => {
+        rd.appendChild(el("div", "log-line mono", k + ": " + v));
+      });
+      (d.diagnostics || []).slice(0, 6).forEach((dg) => {
+        rd.appendChild(el("div", "log-line muted", "[v" + dg.version + " " + dg.slot + "] family=" + dg.identical_failure_cluster + " — " + dg.root_cause));
+      });
+
+      // 11 & 12 Hardening History & Frozen Hashes
+      const hh = document.getElementById("inspHardeningAndHashes");
+      clearEl(hh);
+      (d.interventions || []).forEach((iv) => {
+        hh.appendChild(el("div", "log-line", "v" + iv.version_from + "->v" + iv.version_to + " | " + iv.symptom + " -> " + iv.intervention_type + " (" + iv.outcome + ")"));
+      });
+      const hashes = d.frozen_hashes || {};
+      Object.entries(hashes).forEach(([f, h]) => {
+        hh.appendChild(el("div", "log-line mono muted", f + ": " + String(h).slice(0, 20) + "..."));
+      });
+
+      // 13 & 14 Package Files
+      const fl = document.getElementById("inspFilesList");
+      clearEl(fl);
+      const files = d.package_files || [];
+      if (!files.length) {
+        fl.appendChild(el("div", "muted", "Package files will appear after Step 13 package verification."));
+      } else {
+        files.forEach((f) => {
+          const btn = el("button", "btn", f.path + " (" + formatBytes(f.bytes) + ")");
+          btn.type = "button";
+          btn.style.margin = "3px";
+          btn.addEventListener("click", async () => {
+            const res = await fetch("/api/candidates/" + encodeURIComponent(t.task_id) + "/file?path=" + encodeURIComponent(f.path));
+            if (res.ok) {
+              const jf = await res.json();
+              document.getElementById("inspFileTitle").textContent = "Preview: " + jf.path;
+              document.getElementById("inspFileContent").textContent = jf.content;
+            }
+          });
+          fl.appendChild(btn);
+        });
+      }
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status");
+        if (!res.ok) return;
+        const data = await res.json();
+        renderStatus(data);
+        if (STATE.selectedTaskId) {
+          loadCandidateInspector(STATE.selectedTaskId, false);
+        } else if (data.active_task) {
+          STATE.selectedTaskId = data.active_task.task_id;
+          loadCandidateInspector(data.active_task.task_id, false);
+        }
+      } catch (_err) {}
+    }
+
+    refreshStatus();
+    setInterval(refreshStatus, 2500);
+  </script>
+</body>
+</html>

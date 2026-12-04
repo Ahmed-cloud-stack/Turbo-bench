@@ -53,3 +53,15 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# Autopilot Harbor Task-Creator Factory
+.venv/
+__pycache__/
+*.pyc
+.env
+data/
+factory.db
+factory.db-wal
+factory.db-shm
+scratch/
+exports/
