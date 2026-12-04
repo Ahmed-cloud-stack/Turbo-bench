@@ -58,6 +58,7 @@ def run_all_tests() -> None:
     scratch_dir = tmp_root / "scratch"
     tasks_dir = tmp_root / "tasks"
     exports_dir = tmp_root / "exports"
+    exemplars_dir = tmp_root / "exemplars"
     trunc_flag = tmp_root / "trunc_once.flag"
 
     env_file.write_text(
@@ -84,13 +85,15 @@ def run_all_tests() -> None:
     os.environ["FACTORY_SCRATCH_DIR"] = str(scratch_dir)
     os.environ["FACTORY_TASKS_DIR"] = str(tasks_dir)
     os.environ["FACTORY_EXPORTS_DIR"] = str(exports_dir)
+    os.environ["FACTORY_EXEMPLARS_DIR"] = str(exemplars_dir)
     os.environ["FACTORY_MOCK_LLM"] = "1"
     os.environ["CUSTOM_GRADE_CMD"] = ""
 
     sys.path.insert(0, str(ROOT_DIR))
-    from engine import graders, memory_db, orchestrator
+    from engine import exemplars, graders, memory_db, orchestrator
 
     importlib.reload(memory_db)
+    importlib.reload(exemplars)
     importlib.reload(graders)
     importlib.reload(orchestrator)
     memory_db.init_db()
@@ -134,7 +137,7 @@ def run_all_tests() -> None:
             2,
             2,
             2,
-            1,
+            3,
             600,
             5_000_000,
             50.0,
@@ -197,7 +200,12 @@ def run_all_tests() -> None:
     assert engine._build_and_verify_candidate(str(qt0["task_id"]), "builder-1", version=1)
     assert _sha256(v1_dir / "instruction.md") == spec_hash_before, "Spec changed during Cases retry!"
     assert _sha256(v1_dir / "solution" / "reference.py") == ref_hash_before, "Reference changed during Cases retry!"
-    print("PASS [2,3,4] Checkpointed parallel build, targeted Cases retry/repair, Oracle=1(x2), NOP=0(x2), Auditors, Mutations & qc_evidence.json verified")
+    skel_verify = ROOT_DIR / "templates" / "harbor_skeleton" / "tests" / "verify.py"
+    assert skel_verify.is_file(), f"Missing pre-filled verify.py template at {skel_verify}"
+    assert (v1_dir / "tests" / "verify.py").read_text(encoding="utf-8") == skel_verify.read_text(encoding="utf-8"), (
+        "Expected deterministic verify.py template to match pre-filled skeleton"
+    )
+    print("PASS [2,3,4] Checkpointed parallel build, targeted Cases retry/repair, deterministic verify.py, Oracle=1(x2), NOP=0(x2), Auditors, Mutations & qc_evidence.json verified")
 
     # Test 4 export zip verification
     bundle_zip = exports_dir / "qualified-batch-bundle.zip"
@@ -252,7 +260,8 @@ def run_all_tests() -> None:
         c_pf, pf = _http_json(f"{base_api}/preflight")
         assert c_pf == 200 and pf.get("ok") is True
 
-        # Seed a learned_pattern, verify Reset (Test 1) clears tasks & preserves learned_patterns immediately
+        # Seed a learned_pattern & accepted exemplar archive (with path-traversal entry to ensure safe extraction),
+        # then verify Reset (Test 1) clears tasks while preserving both learned_patterns and accepted_exemplars
         memory_db.promote_or_update_pattern(
             category="persistence-check",
             description="Preserve across operator reset",
@@ -260,9 +269,50 @@ def run_all_tests() -> None:
             symptom="test_seed",
             succeeded=True,
         )
+        drive_staging = tmp_root / "drive_staging"
+        drive_staging.mkdir(parents=True, exist_ok=True)
+        zip_sample = drive_staging / "accepted-mvcc-task.zip"
+        with zipfile.ZipFile(zip_sample, "w") as zf:
+            zf.writestr(
+                "accepted-mvcc-task/instruction.md",
+                "# MVCC Snapshot Compactor\n## Requirements\nImplement deterministic MVCC compaction.\n## Edge Cases\nHandle savepoint rollback.\n",
+            )
+            zf.writestr("accepted-mvcc-task/task.toml", "[task]\nname = 'accepted-mvcc-task'\ndifficulty = 'hard'\n")
+            zf.writestr("accepted-mvcc-task/solution/reference.py", "def compact(rows):\n    return list(rows)\n")
+            zf.writestr("accepted-mvcc-task/tests/verify.py", "def main():\n    assert True\n")
+            zf.writestr(
+                "accepted-mvcc-task/qc_evidence.json",
+                json.dumps(
+                    {
+                        "domain": "Systems",
+                        "auditor_scores": {
+                            "validated_clusters": [
+                                "MVCC snapshot visibility",
+                                "Savepoint rollback semantics",
+                            ]
+                        },
+                    }
+                ),
+            )
+            zf.writestr("../../evil.txt", "blocked traversal payload")
+
+        ingest_res = exemplars.ingest_from_staging_dir(
+            drive_staging,
+            source="gdrive",
+            drive_folder_id="1sQ0lg7m1Ifc9ja5HPz1uiD5K9AVZE8ZM",
+        )
+        assert ingest_res["imported_count"] == 1, f"Expected 1 imported exemplar, got {ingest_res}"
+        assert not (tmp_root / "evil.txt").exists(), "Path traversal file escaped archive extraction!"
+        assert (exemplars_dir / "accepted-mvcc-task" / "instruction.md").is_file()
+        prompt_ctx = memory_db.get_relevant_patterns(domain="Systems")
+        assert "Accepted Hard-Task Format Exemplars" in prompt_ctx and "accepted-mvcc-task" in prompt_ctx, (
+            "Exemplar format context missing from prompt injection!"
+        )
+
         c_st_before, st_before = _http_json(f"{base_api}/status")
         assert c_st_before == 200 and len(st_before["tasks"]) >= 1
         assert len(st_before["learned_patterns"]) >= 1
+        assert len(st_before["accepted_exemplars"]) >= 1
 
         c_rst, rst_res = _http_json(f"{base_api}/autopilot/reset", method="POST", body={})
         assert c_rst == 200 and rst_res.get("tasks_remaining") == 0
@@ -270,16 +320,60 @@ def run_all_tests() -> None:
         assert c_st_after == 200
         assert st_after["tasks"] == [], f"Expected empty board immediately after reset, got {len(st_after['tasks'])}"
         assert len(st_after["learned_patterns"]) >= 1, "Reset wiped learned_patterns!"
-        print("PASS [1] Reset cleared candidate board immediately via API while preserving learned_patterns")
+        assert len(st_after["accepted_exemplars"]) >= 1, "Reset wiped accepted_exemplars!"
+        print("PASS [1] Reset cleared candidate board immediately via API while preserving learned_patterns & exemplars")
 
-        # Test 5: Start batch via API, then Stop, verify zero RUNNING worker jobs and zero orphan python funnels
+        # Test 7: Local reference sample sync, path confinement & deletion
+        c_sync, sync_res = _http_json(f"{base_api}/exemplars/sync", method="POST", body={})
+        assert c_sync == 200 and sync_res.get("imported_count", 0) >= 1
+        c_ex_list, ex_list = _http_json(f"{base_api}/exemplars")
+        assert c_ex_list == 200 and len(ex_list.get("exemplars", [])) == 1
+        ex_id = ex_list["exemplars"][0]["exemplar_id"]
+        c_ex_file, ex_file = _http_json(f"{base_api}/exemplars/{ex_id}/file?path=instruction.md")
+        assert c_ex_file == 200 and "MVCC Snapshot Compactor" in ex_file.get("content", "")
+        c_ex_trav, _ = _http_json(f"{base_api}/exemplars/{ex_id}/file?path=../../etc/passwd")
+        assert c_ex_trav == 403, f"Expected 403 on exemplar path traversal, got {c_ex_trav}"
+        c_ex_del, ex_del = _http_json(f"{base_api}/exemplars/{ex_id}", method="DELETE")
+        assert c_ex_del == 200 and ex_del.get("deleted") is True
+        c_ex_after, ex_after = _http_json(f"{base_api}/exemplars")
+        assert c_ex_after == 200 and ex_after.get("exemplars") == []
+        print("PASS [7] Safe archive extraction, local exemplar sync, prompt injection & API confinement verified")
+
+        # Test 8: Save IDEA_TEMPLATE & LLM_TIMEOUT_SEC via settings API and start batch with Idea Blueprint
+        idea_txt = "Title / Slug: fast-mvcc-ledger\nDomain: Systems\nCore Task: Exact rational ledger with savepoint rollback."
+        c_set, _ = _http_json(
+            f"{base_api}/settings",
+            method="POST",
+            body={"IDEA_TEMPLATE": idea_txt, "LLM_TIMEOUT_SEC": 120, "PERFORMANCE_GRADERS": 3},
+        )
+        assert c_set == 200
+        c_st_idea, st_idea = _http_json(f"{base_api}/status")
+        assert c_st_idea == 200
+        assert st_idea["settings"]["IDEA_TEMPLATE"] == idea_txt
+        assert int(st_idea["settings"]["LLM_TIMEOUT_SEC"]) == 120
+        assert int(st_idea["settings"]["PERFORMANCE_GRADERS"]) == 3
+
+        # Verify Design agent accepts idea_template cleanly
+        from engine import agents as _agents
+        designed = _agents.run_design_step(domain="Systems", learned_context="", idea_template=idea_txt)
+        assert "task_name" in designed and "difficulty_clusters" in designed
+
+        # Test 5: Start batch via API with IDEA_TEMPLATE, then Stop, verify zero RUNNING worker jobs and zero orphan python funnels
         c_start, _ = _http_json(
             f"{base_api}/autopilot/start",
             method="POST",
-            body={"GENERATE_CANDIDATES": 2, "TARGET_BATCH_SIZE": 2, "CONCURRENT_BUILDERS": 2},
+            body={
+                "GENERATE_CANDIDATES": 2,
+                "TARGET_BATCH_SIZE": 2,
+                "CONCURRENT_BUILDERS": 2,
+                "PERFORMANCE_GRADERS": 3,
+                "IDEA_TEMPLATE": idea_txt,
+            },
         )
         assert c_start == 200
         time.sleep(0.6)
+        c_st_run, st_run = _http_json(f"{base_api}/status")
+        assert c_st_run == 200 and st_run["batch"]["idea_template"] == idea_txt
         c_stop, stop_res = _http_json(f"{base_api}/autopilot/stop", method="POST", body={})
         assert c_stop == 200 and stop_res.get("active") is False
         time.sleep(0.4)
@@ -289,7 +383,7 @@ def run_all_tests() -> None:
         assert not running_jobs, f"Ghost RUNNING jobs left after Stop: {running_jobs}"
         pgrep = subprocess.run(["pgrep", "-f", "engine\\.orchestrator"], capture_output=True, text=True, check=False)
         assert not pgrep.stdout.strip(), f"Orphan python funnel left after Stop: {pgrep.stdout}"
-        print("PASS [5] Stop killed funnel & left zero RUNNING worker jobs or orphan processes")
+        print("PASS [5,8] IDEA_TEMPLATE + Fast-Hard defaults + Stop clean shutdown verified")
 
     finally:
         srv_proc.terminate()

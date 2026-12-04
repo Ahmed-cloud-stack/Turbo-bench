@@ -46,25 +46,42 @@ def _assert_valid_python(code: str, label: str) -> None:
         raise RuntimeError(f"{label} failed Python syntax check: {exc}") from exc
 
 
-def run_design_step(*, domain: str, learned_context: str) -> Dict[str, Any]:
-    """Steps 1-3: Propose 3 concepts and select strongest (small JSON metadata only)."""
+def run_design_step(*, domain: str, learned_context: str, idea_template: str = "") -> Dict[str, Any]:
+    """Steps 1-3: Propose 3 concepts (or lock onto operator Idea Template) and select strongest."""
     model = memory_db.env_str("DESIGN_MODEL", "sensenova-6.8-flash")
     hint = DOMAIN_HINTS.get(domain, DOMAIN_HINTS["Mixed"])
-    sys_prompt = (
-        "You are a Benchmark Concept Architect. Propose 3 distinct Python engineering task concepts "
-        "requiring exact arithmetic, branching rollback, non-recursive execution (<256 MiB), and <100 changed-line repair, "
-        "then select the strongest.\n"
-        "Return ONLY compact JSON inside ```json ... ```:\n"
-        '{"selected": {"task_name": "slug", "domain": "...", "concept_summary": "...", '
-        '"design_novelty": 0.85, "difficulty_clusters": ["c1", "c2", "c3", "c4"]}, "ranked": []}'
-    )
-    usr_prompt = f"Target Domain: {domain} ({hint})\n{learned_context}\nPick the hardest realistic concept."
+    seed = (idea_template or memory_db.env_str("IDEA_TEMPLATE", "")).strip()
+    if seed:
+        sys_prompt = (
+            "You are a Benchmark Concept Architect. Convert the operator's Task Idea Blueprint directly "
+            "into a Harbor task specification plan requiring exact arithmetic, branching rollback, "
+            "non-recursive execution (<256 MiB), and <100 changed-line repair.\n"
+            "Return ONLY compact JSON inside ```json ... ```:\n"
+            '{"selected": {"task_name": "slug", "domain": "...", "concept_summary": "...", '
+            '"design_novelty": 0.9, "difficulty_clusters": ["c1", "c2", "c3", "c4"]}, "ranked": []}'
+        )
+        usr_prompt = (
+            f"Target Domain: {domain} ({hint})\n"
+            f"Operator Idea Blueprint:\n{seed[:2500]}\n\n"
+            f"{learned_context}\n"
+            "Format the operator idea into a hard, unambiguous Harbor task."
+        )
+    else:
+        sys_prompt = (
+            "You are a Benchmark Concept Architect. Propose 3 distinct Python engineering task concepts "
+            "requiring exact arithmetic, branching rollback, non-recursive execution (<256 MiB), and <100 changed-line repair, "
+            "then select the strongest.\n"
+            "Return ONLY compact JSON inside ```json ... ```:\n"
+            '{"selected": {"task_name": "slug", "domain": "...", "concept_summary": "...", '
+            '"design_novelty": 0.85, "difficulty_clusters": ["c1", "c2", "c3", "c4"]}, "ranked": []}'
+        )
+        usr_prompt = f"Target Domain: {domain} ({hint})\n{learned_context}\nPick the hardest realistic concept."
     raw, _ = memory_db.call_llm_raw(
         model_name=model,
         system_prompt=sys_prompt,
         user_prompt=usr_prompt,
-        temperature=0.35,
-        max_tokens=1400,
+        temperature=0.2 if seed else 0.35,
+        max_tokens=1100 if seed else 1400,
         role_tag="design",
     )
     parsed = memory_db.extract_json_fence(raw)
@@ -81,7 +98,7 @@ def run_design_step(*, domain: str, learned_context: str) -> Dict[str, Any]:
     return {
         "task_name": sanitize_task_name(str(sel.get("task_name") or "harbor-engine")),
         "domain": str(sel.get("domain") or ("Systems" if domain == "Mixed" else domain)),
-        "concept_summary": str(sel.get("concept_summary") or "Deterministic state engine with branching rollback."),
+        "concept_summary": str(sel.get("concept_summary") or (seed[:280] if seed else "Deterministic state engine with branching rollback.")),
         "design_novelty": max(0.1, min(1.0, float(sel.get("design_novelty") or 0.85))),
         "difficulty_clusters": clusters,
         "concepts_considered": parsed.get("ranked") if isinstance(parsed.get("ranked"), list) else [],
@@ -306,33 +323,13 @@ def run_verifier_step(
     sample_names: List[str],
     learned_context: str,
 ) -> Dict[str, str]:
-    """Steps 9-10: Build standalone tests/verify.py via ```python fence + tests/test.sh."""
-    model = memory_db.env_str("MAIN_MODEL", "sensenova-6.8-flash")
-    sys_prompt = (
-        "You are the Standalone Verifier Author. Write `tests/verify.py` (MUST NEVER import `reference.py`!).\n"
-        "Requirements:\n"
-        "- Checks `/app/deployed_program.py` and `/tests/expected_answers.json` (with `Path.cwd()` fallback for local grading).\n"
-        "- Checks patch line count vs `/tests/original.py.txt` (fails if >= 100 changed lines).\n"
-        "- Runs `/app/deployed_program.py <case.json>` via subprocess with timeout.\n"
-        "- Prints exact summary lines:\n"
-        "  CHECKS_PASSED=<int>\n  CHECKS_FAILED=<int>\n  PATCH_LINES=<int>\n  FAILED_FAMILIES=<comma-separated or none>\n"
-        "- Returns exit code 0 ONLY if CHECKS_FAILED == 0 and CHECKS_PASSED > 0.\n"
-        "Output ONLY a closed ```python ... ``` block."
-    )
-    usr_prompt = (
-        f"Samples: {', '.join(sample_names)}\n{learned_context}\n\n"
-        f"--- INSTRUCTION.MD ---\n{instruction_md[:4000]}\n\n"
-        f"--- CASES.PY ---\n{cases_py[:5000]}"
-    )
-    verify_py = memory_db.call_llm_fenced_python(
-        model_name=model,
-        system_prompt=sys_prompt,
-        user_prompt=usr_prompt,
-        role_tag="verify",
-        required_markers=["CHECKS_PASSED", "CHECKS_FAILED"],
-        min_chars=250,
-        temperature=0.08,
-    )
+    """Steps 9-10: Deterministically render standalone tests/verify.py + tests/test.sh from skeleton."""
+    tpl_verify = memory_db.ROOT_DIR / "templates" / "harbor_skeleton" / "tests" / "verify.py"
+    if tpl_verify.is_file():
+        verify_py = tpl_verify.read_text(encoding="utf-8")
+    else:
+        raise RuntimeError("Missing deterministic verifier template at templates/harbor_skeleton/tests/verify.py")
+
     if "import reference" in verify_py or "from reference" in verify_py:
         raise RuntimeError("verify.py illegally imported reference.py")
     _assert_valid_python(verify_py, "verify.py")

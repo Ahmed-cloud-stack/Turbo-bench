@@ -273,7 +273,9 @@ class BatchFunnelEngine:
         self.should_continue = should_continue or (lambda: True)
         self.progress_cb = progress_cb
         self.started_mono = time.monotonic() - float(batch.get("elapsed_sec") or 0.0)
-        self.perf_sem = threading.Semaphore(max(1, int(batch.get("perf_graders") or 1)))
+        self.perf_graders = max(1, int(batch.get("perf_graders") or 1))
+        self.perf_sem = threading.Semaphore(self.perf_graders)
+        self.cp_lock = threading.Lock()
         self.custom_grade_cmd = str(batch.get("custom_grade_cmd") or memory_db.env_str("CUSTOM_GRADE_CMD", ""))
         self.stall_timeout_sec = max(60, memory_db.env_int("STALL_TIMEOUT_SEC", 300))
 
@@ -325,13 +327,14 @@ class BatchFunnelEngine:
         return {"completed_steps": [], "timings_ms": {}, "retries": {}}
 
     def _save_checkpoint(self, task_id: str, pkg_dir: Path, cp: Dict[str, Any]) -> None:
-        pkg_dir.mkdir(parents=True, exist_ok=True)
-        (pkg_dir / ".checkpoint.json").write_text(json.dumps(cp, indent=2), encoding="utf-8")
-        memory_db.update_task(
-            task_id,
-            checkpoint_json=json.dumps(cp),
-            step_timings_json=json.dumps(cp.get("timings_ms", {})),
-        )
+        with self.cp_lock:
+            pkg_dir.mkdir(parents=True, exist_ok=True)
+            (pkg_dir / ".checkpoint.json").write_text(json.dumps(cp, indent=2), encoding="utf-8")
+            memory_db.update_task(
+                task_id,
+                checkpoint_json=json.dumps(cp),
+                step_timings_json=json.dumps(cp.get("timings_ms", {})),
+            )
 
     def _run_checkpointed_step(
         self,
@@ -347,8 +350,9 @@ class BatchFunnelEngine:
         fn: Callable[[], Any],
         max_retries: int = 3,
     ) -> Any:
-        if step_key in cp.get("completed_steps", []):
-            return None
+        with self.cp_lock:
+            if step_key in cp.get("completed_steps", []):
+                return None
 
         self._set_step(task_id, stage, step_num, f"[{worker_slot} | {key_lbl}] {step_key}")
         last_err: Optional[Exception] = None
@@ -359,9 +363,10 @@ class BatchFunnelEngine:
             try:
                 res = fn()
                 ms = int(round((time.monotonic() - t0) * 1000))
-                cp.setdefault("timings_ms", {})[step_key] = ms
-                if step_key not in cp.setdefault("completed_steps", []):
-                    cp["completed_steps"].append(step_key)
+                with self.cp_lock:
+                    cp.setdefault("timings_ms", {})[step_key] = ms
+                    if step_key not in cp.setdefault("completed_steps", []):
+                        cp["completed_steps"].append(step_key)
                 self._save_checkpoint(task_id, pkg_dir, cp)
                 memory_db.log_activity(
                     f"[{worker_slot} | {key_lbl}] {step_key} completed in {ms} ms",
@@ -373,7 +378,8 @@ class BatchFunnelEngine:
                 return res
             except Exception as exc:
                 last_err = exc
-                cp.setdefault("retries", {})[step_key] = int(cp.get("retries", {}).get(step_key, 0)) + 1
+                with self.cp_lock:
+                    cp.setdefault("retries", {})[step_key] = int(cp.get("retries", {}).get(step_key, 0)) + 1
                 self._save_checkpoint(task_id, pkg_dir, cp)
                 memory_db.log_activity(
                     f"[{worker_slot} | {key_lbl}] {step_key} retry {attempt}/{max_retries}: {str(exc)[:180]}",
@@ -406,10 +412,13 @@ class BatchFunnelEngine:
             detail=f"Designing concept ({key_lbl})",
         )
         try:
-            learned = memory_db.get_relevant_patterns(limit=5)
+            target_dom = str(self.batch.get("domain") or "Mixed")
+            idea_tpl = str(self.batch.get("idea_template") or memory_db.env_str("IDEA_TEMPLATE", ""))
+            learned = memory_db.get_relevant_patterns(limit=5, domain=target_dom)
             concept = agents.run_design_step(
-                domain=str(self.batch.get("domain") or "Mixed"),
+                domain=target_dom,
                 learned_context=learned,
+                idea_template=idea_tpl,
             )
             unique_name = f"{concept['task_name']}-{os.urandom(2).hex()}"
             task_id = memory_db.create_task(
@@ -482,7 +491,9 @@ class BatchFunnelEngine:
             "concept_summary": task.get("concept_summary", ""),
             "difficulty_clusters": json.loads(str(task.get("difficulty_clusters_json") or "[]")),
         }
-        learned = memory_db.get_relevant_patterns(limit=6)
+        learned = memory_db.get_relevant_patterns(
+            limit=6, domain=str(concept.get("domain") or "")
+        )
 
         job_id = memory_db.create_worker_job(
             batch_id=self.batch_id,
@@ -551,61 +562,92 @@ class BatchFunnelEngine:
             )
             reference_py = (sol_dir / "reference.py").read_text(encoding="utf-8")
 
-            # Step 6: Defect (deployed_program.py, samples/, Dockerfile)
-            def _step_defect() -> None:
-                res = agents.run_defect_step(
-                    concept=concept,
-                    instruction_md=instruction_md,
-                    reference_py=reference_py,
-                    learned_context=learned,
+            # Step 6 (Defect) + Step 7 (Compact Cases Pass-1): run in parallel when both pending!
+            # Defect reads reference_py + instruction_md; Cases reads ONLY instruction_md.
+            def _run_defect_branch() -> None:
+                memory_db.set_llm_context(
+                    batch_id=self.batch_id,
+                    task_id=task_id,
+                    worker_slot=worker_slot,
+                    api_key_index=key_idx,
                 )
-                (env_dir / "deployed_program.py").write_text(res["deployed_program_py"], encoding="utf-8")
-                (tests_dir / "original.py.txt").write_text(res["deployed_program_py"], encoding="utf-8")
-                for fname, content in res["samples"].items():
-                    (samples_dir / fname).write_text(content, encoding="utf-8")
-                df_txt = _render_from_template(
-                    "environment/Dockerfile",
-                    {},
-                    "FROM python:3.11.9-slim-bookworm\nRUN command -v tmux && tmux -V\nWORKDIR /app\nCOPY deployed_program.py /app/deployed_program.py\nCOPY samples /app/samples\n",
-                )
-                (env_dir / "Dockerfile").write_text(df_txt, encoding="utf-8")
 
-            self._run_checkpointed_step(
+                def _step_defect() -> None:
+                    res = agents.run_defect_step(
+                        concept=concept,
+                        instruction_md=instruction_md,
+                        reference_py=reference_py,
+                        learned_context=learned,
+                    )
+                    (env_dir / "deployed_program.py").write_text(res["deployed_program_py"], encoding="utf-8")
+                    (tests_dir / "original.py.txt").write_text(res["deployed_program_py"], encoding="utf-8")
+                    for fname, content in res["samples"].items():
+                        (samples_dir / fname).write_text(content, encoding="utf-8")
+                    df_txt = _render_from_template(
+                        "environment/Dockerfile",
+                        {},
+                        "FROM python:3.11.9-slim-bookworm\nRUN command -v tmux && tmux -V\nWORKDIR /app\nCOPY deployed_program.py /app/deployed_program.py\nCOPY samples /app/samples\n",
+                    )
+                    (env_dir / "Dockerfile").write_text(df_txt, encoding="utf-8")
+
+                self._run_checkpointed_step(
+                    task_id=task_id,
+                    pkg_dir=pkg_dir,
+                    cp=cp,
+                    step_key="defect",
+                    step_num=6,
+                    stage="BUILDING",
+                    worker_slot=worker_slot,
+                    key_lbl=key_lbl,
+                    fn=_step_defect,
+                )
+
+            def _run_cases_branch() -> None:
+                cases_key_idx = (key_idx + 1) % memory_db.api_key_pool_size()
+                cases_key_lbl = memory_db.key_label(cases_key_idx)
+                memory_db.set_llm_context(
+                    batch_id=self.batch_id,
+                    task_id=task_id,
+                    worker_slot=worker_slot,
+                    api_key_index=cases_key_idx,
+                )
+
+                def _step_cases_p1() -> None:
+                    cases_py = agents.run_cases_compact_step(
+                        instruction_md=instruction_md,
+                        sample_names=["sample_basic.json"],
+                        learned_context=learned,
+                    )
+                    (tests_dir / "cases.py").write_text(cases_py, encoding="utf-8")
+
+                self._run_checkpointed_step(
+                    task_id=task_id,
+                    pkg_dir=pkg_dir,
+                    cp=cp,
+                    step_key="cases",
+                    step_num=7,
+                    stage="BUILDING",
+                    worker_slot=worker_slot,
+                    key_lbl=cases_key_lbl,
+                    fn=_step_cases_p1,
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as par_build:
+                f_def = par_build.submit(_run_defect_branch)
+                f_cas = par_build.submit(_run_cases_branch)
+                f_def.result()
+                f_cas.result()
+
+            memory_db.set_llm_context(
+                batch_id=self.batch_id,
                 task_id=task_id,
-                pkg_dir=pkg_dir,
-                cp=cp,
-                step_key="defect",
-                step_num=6,
-                stage="BUILDING",
                 worker_slot=worker_slot,
-                key_lbl=key_lbl,
-                fn=_step_defect,
+                api_key_index=key_idx,
             )
             sample_names = sorted(p.name for p in samples_dir.glob("*.json"))
-
-            # Step 7: Compact Cases Pass-1 (ONLY cases retried on truncation/syntax error!)
-            def _step_cases_p1() -> None:
-                cases_py = agents.run_cases_compact_step(
-                    instruction_md=instruction_md,
-                    sample_names=sample_names,
-                    learned_context=learned,
-                )
-                (tests_dir / "cases.py").write_text(cases_py, encoding="utf-8")
-
-            self._run_checkpointed_step(
-                task_id=task_id,
-                pkg_dir=pkg_dir,
-                cp=cp,
-                step_key="cases",
-                step_num=7,
-                stage="BUILDING",
-                worker_slot=worker_slot,
-                key_lbl=key_lbl,
-                fn=_step_cases_p1,
-            )
             compact_cases_py = (tests_dir / "cases.py").read_text(encoding="utf-8")
 
-            # Step 10 (Pass 1): Verifier + expected_answers.json
+            # Step 10 (Pass 1): Deterministic Template Verifier + expected_answers.json
             def _step_verify() -> None:
                 vres = agents.run_verifier_step(
                     instruction_md=instruction_md,
@@ -630,7 +672,7 @@ class BatchFunnelEngine:
                 fn=_step_verify,
             )
 
-            # Step 11-12 Pass-1: Compact Oracle & NOP
+            # Step 11-12 Pass-1: Compact Oracle & NOP (with 1 targeted Cases repair if Oracle mismatches)
             self._set_step(task_id, "VERIFYING", 11, f"[{worker_slot} | {key_lbl}] Pass-1 Oracle")
             t_o1 = time.monotonic()
             o_p1 = graders.execute_grade(
@@ -639,6 +681,29 @@ class BatchFunnelEngine:
                 custom_grade_cmd=self.custom_grade_cmd,
                 perf_sem=self.perf_sem,
             )
+            if int(o_p1["reward"]) != 1:
+                memory_db.log_activity(
+                    f"[{worker_slot} | {key_lbl}] Pass-1 Oracle mismatch -> targeted Cases repair (preserving Spec/Ref/Defect)",
+                    batch_id=self.batch_id,
+                    task_id=task_id,
+                    step=11,
+                    level="WARN",
+                )
+                repaired_cases = agents.run_cases_compact_step(
+                    instruction_md=instruction_md
+                    + f"\n\nREPAIR NOTE (previous Pass-1 Oracle output mismatch):\n{o_p1['raw_logs'][-800:]}\n",
+                    sample_names=sample_names,
+                    learned_context=learned,
+                )
+                (tests_dir / "cases.py").write_text(repaired_cases, encoding="utf-8")
+                compact_cases_py = repaired_cases
+                generate_expected_answers(pkg_dir)
+                o_p1 = graders.execute_grade(
+                    task_dir=pkg_dir,
+                    agent_mode="oracle",
+                    custom_grade_cmd=self.custom_grade_cmd,
+                    perf_sem=self.perf_sem,
+                )
             cp.setdefault("timings_ms", {})["oracle_p1"] = int(round((time.monotonic() - t_o1) * 1000))
             if int(o_p1["reward"]) != 1:
                 raise RuntimeError(f"Pass-1 Oracle failed (reward={o_p1['reward']}): {o_p1['raw_logs'][-240:]}")
@@ -746,6 +811,7 @@ class BatchFunnelEngine:
                     custom_grade_cmd=self.custom_grade_cmd,
                     perf_sem=self.perf_sem,
                 ),
+                max_workers=self.perf_graders,
             )
             if not fixture_eval["passed"]:
                 raise RuntimeError("Verifier fixture matrix failed to reject all broken fixtures")
@@ -962,6 +1028,7 @@ class BatchFunnelEngine:
                     custom_grade_cmd=self.custom_grade_cmd,
                     perf_sem=self.perf_sem,
                 ),
+                max_workers=self.perf_graders,
             )
 
             # Step 18-19: Hard QUALIFY Gate + qc_evidence.json

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -229,6 +230,7 @@ def run_verifier_fixture_matrix(
     reference_py: str,
     deployed_program_py: str,
     grade_fn: Optional[Callable[[Path], Dict[str, Any]]] = None,
+    max_workers: int = 3,
 ) -> Dict[str, Any]:
     """
     Verify that tests/verify.py rejects all 4 synthetic flawed fixtures with reward=0:
@@ -251,9 +253,8 @@ def run_verifier_fixture_matrix(
         ("fixture_near_miss", near_miss),
     ]
 
-    results: List[Dict[str, Any]] = []
-    all_rejected = True
-    for name, code in fixtures:
+    def _run_one(item: Tuple[str, str]) -> Dict[str, Any]:
+        name, code = item
         try:
             res = _evaluate_candidate_code_with_verify(
                 package_dir=package_dir, candidate_code=code, grade_fn=grade_fn
@@ -261,11 +262,16 @@ def run_verifier_fixture_matrix(
             reward = int(res.get("reward", 0))
         except Exception:
             reward = 0
-        rejected = reward == 0
-        if not rejected:
-            all_rejected = False
-        results.append({"name": name, "reward": reward, "rejected": rejected})
+        return {"name": name, "reward": reward, "rejected": reward == 0}
 
+    workers = max(1, min(len(fixtures), int(max_workers or 1)))
+    if workers > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_run_one, fixtures))
+    else:
+        results = [_run_one(fx) for fx in fixtures]
+
+    all_rejected = all(bool(r["rejected"]) for r in results)
     return {"passed": all_rejected, "fixtures": results}
 
 
@@ -275,10 +281,9 @@ def evaluate_mutation_suite(
     mutants: List[Dict[str, str]],
     kill_floor: float,
     grade_fn: Optional[Callable[[Path], Dict[str, Any]]] = None,
+    max_workers: int = 3,
 ) -> Dict[str, Any]:
-    results: List[Dict[str, Any]] = []
-    killed = 0
-    for m in mutants:
+    def _run_one(m: Dict[str, str]) -> Dict[str, Any]:
         try:
             res = _evaluate_candidate_code_with_verify(
                 package_dir=package_dir, candidate_code=m["code"], grade_fn=grade_fn
@@ -286,17 +291,21 @@ def evaluate_mutation_suite(
             reward = int(res.get("reward", 0))
         except Exception:
             reward = 0
-        is_killed = reward == 0
-        if is_killed:
-            killed += 1
-        results.append(
-            {
-                "name": m["name"],
-                "defect_focus": m.get("defect_focus", ""),
-                "reward": reward,
-                "killed": is_killed,
-            }
-        )
+        return {
+            "name": m["name"],
+            "defect_focus": m.get("defect_focus", ""),
+            "reward": reward,
+            "killed": reward == 0,
+        }
+
+    workers = max(1, min(max(1, len(mutants)), int(max_workers or 1)))
+    if workers > 1 and len(mutants) > 1:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_run_one, mutants))
+    else:
+        results = [_run_one(m) for m in mutants]
+
+    killed = sum(1 for r in results if r["killed"])
     total = len(results)
     rate = round(killed / total, 3) if total > 0 else 0.0
     return {

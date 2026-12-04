@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ENV_PATH = Path(os.environ.get("FACTORY_ENV_PATH") or (ROOT_DIR / ".env")).resolve()
 DB_PATH = Path(os.environ.get("FACTORY_DB_PATH") or (ROOT_DIR / "data" / "factory.db")).resolve()
+EXEMPLARS_ROOT = Path(os.environ.get("FACTORY_EXEMPLARS_DIR") or (ROOT_DIR / "exemplars")).resolve()
 
 _DB_LOCK = threading.RLock()
 _LLM_CTX = threading.local()
@@ -293,6 +294,7 @@ def init_db() -> None:
                   status TEXT NOT NULL DEFAULT 'RUNNING',
                   stop_reason TEXT NOT NULL DEFAULT '',
                   elapsed_sec REAL NOT NULL DEFAULT 0.0,
+                  idea_template TEXT NOT NULL DEFAULT '',
                   started_at TEXT NOT NULL,
                   updated_at TEXT NOT NULL
                 );
@@ -445,6 +447,21 @@ def init_db() -> None:
                   message TEXT NOT NULL,
                   created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS accepted_exemplars (
+                  exemplar_id TEXT PRIMARY KEY,
+                  task_name TEXT NOT NULL UNIQUE,
+                  domain TEXT NOT NULL DEFAULT 'Systems',
+                  source TEXT NOT NULL DEFAULT 'gdrive',
+                  drive_folder_id TEXT NOT NULL DEFAULT '',
+                  drive_file_id TEXT NOT NULL DEFAULT '',
+                  local_dir TEXT NOT NULL DEFAULT '',
+                  instruction_excerpt TEXT NOT NULL DEFAULT '',
+                  format_blueprint TEXT NOT NULL DEFAULT '',
+                  difficulty_clusters_json TEXT NOT NULL DEFAULT '[]',
+                  file_list_json TEXT NOT NULL DEFAULT '[]',
+                  imported_at TEXT NOT NULL
+                );
                 """
             )
             _ensure_columns(
@@ -460,6 +477,13 @@ def init_db() -> None:
                     "qc_evidence_json": "TEXT NOT NULL DEFAULT '{}'",
                     "step_started_at": "TEXT NOT NULL DEFAULT ''",
                     "builder_slot": "TEXT NOT NULL DEFAULT ''",
+                },
+            )
+            _ensure_columns(
+                conn,
+                "batches",
+                {
+                    "idea_template": "TEXT NOT NULL DEFAULT ''",
                 },
             )
             _ensure_columns(
@@ -1104,7 +1128,7 @@ def promote_or_update_pattern(
             conn.close()
 
 
-def get_relevant_patterns(limit: int = 6) -> str:
+def get_relevant_patterns(limit: int = 6, domain: str = "") -> str:
     with _DB_LOCK:
         conn = _get_connection()
         try:
@@ -1119,14 +1143,163 @@ def get_relevant_patterns(limit: int = 6) -> str:
             ).fetchall()
         finally:
             conn.close()
+    lines: List[str] = []
+    if rows:
+        lines.append("### Outcome-Weighted Factory Memory (apply strictly):")
+        for r in rows:
+            lines.append(
+                f"- [{r['category']}] (w={r['weight_score']}): {r['rule_prompt']}"
+            )
+    ex_ctx = get_exemplar_prompt_context(domain=domain, limit=2)
+    if ex_ctx:
+        if lines:
+            lines.append("")
+        lines.append(ex_ctx)
+    return "\n".join(lines)
+
+
+def upsert_accepted_exemplar(
+    *,
+    task_name: str,
+    domain: str,
+    source: str,
+    drive_folder_id: str = "",
+    drive_file_id: str = "",
+    local_dir: str = "",
+    instruction_excerpt: str = "",
+    format_blueprint: str = "",
+    difficulty_clusters: Optional[List[str]] = None,
+    file_list: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    now = utc_now_iso()
+    clusters_json = json.dumps(difficulty_clusters or [])
+    files_json = json.dumps(file_list or [])
+    with _DB_LOCK:
+        conn = _get_connection()
+        try:
+            existing = conn.execute(
+                "SELECT exemplar_id FROM accepted_exemplars WHERE task_name = ?",
+                (task_name,),
+            ).fetchone()
+            ex_id = str(existing["exemplar_id"]) if existing else f"ex_{uuid.uuid4().hex[:10]}"
+            if existing:
+                conn.execute(
+                    """
+                    UPDATE accepted_exemplars
+                    SET domain = ?, source = ?, drive_folder_id = ?, drive_file_id = ?,
+                        local_dir = ?, instruction_excerpt = ?, format_blueprint = ?,
+                        difficulty_clusters_json = ?, file_list_json = ?, imported_at = ?
+                    WHERE exemplar_id = ?
+                    """,
+                    (
+                        domain,
+                        source,
+                        drive_folder_id,
+                        drive_file_id,
+                        local_dir,
+                        instruction_excerpt[:3000],
+                        format_blueprint[:4000],
+                        clusters_json,
+                        files_json,
+                        now,
+                        ex_id,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO accepted_exemplars (
+                      exemplar_id, task_name, domain, source, drive_folder_id, drive_file_id,
+                      local_dir, instruction_excerpt, format_blueprint,
+                      difficulty_clusters_json, file_list_json, imported_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        ex_id,
+                        task_name,
+                        domain,
+                        source,
+                        drive_folder_id,
+                        drive_file_id,
+                        local_dir,
+                        instruction_excerpt[:3000],
+                        format_blueprint[:4000],
+                        clusters_json,
+                        files_json,
+                        now,
+                    ),
+                )
+            conn.commit()
+            row = conn.execute(
+                "SELECT * FROM accepted_exemplars WHERE exemplar_id = ?", (ex_id,)
+            ).fetchone()
+            return dict(row) if row else {"exemplar_id": ex_id, "task_name": task_name}
+        finally:
+            conn.close()
+
+
+def list_accepted_exemplars(limit: int = 50) -> List[Dict[str, Any]]:
+    with _DB_LOCK:
+        conn = _get_connection()
+        try:
+            rows = conn.execute(
+                "SELECT * FROM accepted_exemplars ORDER BY imported_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def delete_accepted_exemplar(exemplar_id: str) -> bool:
+    with _DB_LOCK:
+        conn = _get_connection()
+        try:
+            cur = conn.execute(
+                "DELETE FROM accepted_exemplars WHERE exemplar_id = ?", (exemplar_id,)
+            )
+            conn.commit()
+            return (cur.rowcount or 0) > 0
+        finally:
+            conn.close()
+
+
+def get_exemplar_prompt_context(domain: str = "", limit: int = 2) -> str:
+    with _DB_LOCK:
+        conn = _get_connection()
+        try:
+            if domain and domain != "Mixed":
+                rows = conn.execute(
+                    """
+                    SELECT task_name, domain, format_blueprint, instruction_excerpt
+                    FROM accepted_exemplars
+                    ORDER BY CASE WHEN lower(domain) = lower(?) THEN 0 ELSE 1 END, imported_at DESC
+                    LIMIT ?
+                    """,
+                    (domain, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT task_name, domain, format_blueprint, instruction_excerpt
+                    FROM accepted_exemplars
+                    ORDER BY imported_at DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+        finally:
+            conn.close()
     if not rows:
         return ""
-    lines = ["### Outcome-Weighted Factory Memory (apply strictly):"]
+    blocks = ["### Accepted Hard-Task Format Exemplars (match structure & difficulty bar):"]
     for r in rows:
-        lines.append(
-            f"- [{r['category']}] (w={r['weight_score']}): {r['rule_prompt']}"
+        blocks.append(
+            f"#### Exemplar `{r['task_name']}` ({r['domain']})\n"
+            f"{str(r['format_blueprint'])[:1200]}\n"
+            f"Instruction sample:\n{str(r['instruction_excerpt'])[:700]}"
         )
-    return "\n".join(lines)
+    return "\n\n".join(blocks)
 
 
 def get_verified_hard_tasks(batch_id: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -1891,7 +2064,7 @@ def call_llm_raw(
         raise RuntimeError("No API keys configured in OPENAI_API_KEYS / OPENAI_API_KEY")
 
     base_url = env_str("OPENAI_BASE_URL", "https://token.sensenova.ai/v1").rstrip("/")
-    timeout_sec = max(300.0, env_float("LLM_TIMEOUT_SEC", 300.0))
+    timeout_sec = max(30.0, env_float("LLM_TIMEOUT_SEC", 120.0))
     attempts = max_attempts or max(2, env_int("LLM_MAX_ATTEMPTS", 4))
     key_idx = ctx_key_idx % len(keys)
     last_err: Optional[Exception] = None

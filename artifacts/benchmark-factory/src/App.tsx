@@ -129,6 +129,8 @@ interface FactorySettings {
   BLIND_PASS_THRESHOLD?: number;
   CRITIC_PASS_THRESHOLD?: number;
   STALL_TIMEOUT_SEC?: number;
+  LLM_TIMEOUT_SEC?: number;
+  IDEA_TEMPLATE?: string;
   FACTORY_MOCK_LLM?: boolean;
 }
 
@@ -136,6 +138,19 @@ interface PreflightInfo {
   ok: boolean;
   mode: string;
   detail: string;
+}
+
+interface AcceptedExemplarRow {
+  exemplar_id: string;
+  task_name: string;
+  domain: string;
+  source: string;
+  drive_folder_id: string;
+  instruction_excerpt: string;
+  format_blueprint: string;
+  difficulty_clusters_json: string;
+  file_list_json: string;
+  imported_at: string;
 }
 
 interface StatusPayload {
@@ -166,6 +181,7 @@ interface StatusPayload {
   activity_logs: LogEntry[];
   interventions: InterventionRow[];
   learned_patterns: LearnedPatternRow[];
+  accepted_exemplars?: AcceptedExemplarRow[];
 }
 
 interface CandidateDetailPayload {
@@ -241,6 +257,17 @@ function stageBadgeClass(stage: string) {
   }
 }
 
+const DEFAULT_IDEA_TEMPLATE = `Title / Slug: <short-kebab-case-slug>
+Domain: <Systems | Algorithms | Security | Data | Scientific>
+Core Task & CLI Contract:
+- Implement or fix a Python 3.11 stdlib CLI at /app/deployed_program.py reading input files/flags and writing canonical JSON output.
+Exact Invariants & Hard Reasoning Clusters (at least 3):
+1. Exact arithmetic / zero-drift state transitions (use integer / Fraction arithmetic, no naive float accumulation).
+2. Transactional nesting (BEGIN / SAVEPOINT / ROLLBACK / COMMIT with deterministic cleanup).
+3. Bounded resource envelope (<= 256 MiB RAM, iterative algorithms, zero unbounded recursion).
+Defect / Repair Scope (<100 changed lines in deployed_program.py):
+- Fix broken boundary / rounding / tie-break rule, leaked savepoint mutation, or O(N^2) hotspot.`;
+
 export default function App() {
   const [tab, setTab] = useState<TabKey>('autopilot');
   const [statusData, setStatusData] = useState<StatusPayload | null>(null);
@@ -253,15 +280,15 @@ export default function App() {
   });
   const [toast, setToast] = useState<{ msg: string; isError?: boolean } | null>(null);
 
-  // Batch & Model form state
+  // Batch & Model form state (pre-filled with 10-15m Fast-Hard defaults)
   const [domain, setDomain] = useState('Mixed');
-  const [genCandidates, setGenCandidates] = useState(20);
-  const [targetQualified, setTargetQualified] = useState(3);
-  const [maxRevisions, setMaxRevisions] = useState(10);
+  const [genCandidates, setGenCandidates] = useState(4);
+  const [targetQualified, setTargetQualified] = useState(2);
+  const [maxRevisions, setMaxRevisions] = useState(4);
   const [designWorkers, setDesignWorkers] = useState(2);
   const [builders, setBuilders] = useState(2);
   const [calibWorkers, setCalibWorkers] = useState(2);
-  const [perfGraders, setPerfGraders] = useState(1);
+  const [perfGraders, setPerfGraders] = useState(3);
   const [maxHours, setMaxHours] = useState(24);
   const [maxTokens, setMaxTokens] = useState(5000000);
   const [maxCost, setMaxCost] = useState(50);
@@ -272,6 +299,8 @@ export default function App() {
   const [mutationKillFloor, setMutationKillFloor] = useState(0.67);
   const [blindPassThreshold, setBlindPassThreshold] = useState(0.34);
   const [stallTimeoutSec, setStallTimeoutSec] = useState(300);
+  const [llmTimeoutSec, setLlmTimeoutSec] = useState(120);
+  const [ideaTemplate, setIdeaTemplate] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
 
   // Settings form state
@@ -289,6 +318,17 @@ export default function App() {
   const [autoZip, setAutoZip] = useState(true);
   const [autoPush, setAutoPush] = useState(false);
   const [mockLlm, setMockLlm] = useState(false);
+
+  // Local reference samples library state
+  const [samplesBusy, setSamplesBusy] = useState(false);
+  const [confirmDeleteExemplarId, setConfirmDeleteExemplarId] = useState('');
+  const [exemplarPreview, setExemplarPreview] = useState<{
+    exemplarId: string;
+    taskName: string;
+    path: string;
+    content: string;
+  } | null>(null);
+
   // Ref avoids stale closure: status poll runs on an interval and must NOT
   // overwrite local edits every 2.5s after the first settings hydrate.
   const formHydratedRef = useRef(false);
@@ -301,13 +341,13 @@ export default function App() {
   const applySettingsToForm = (s: StatusPayload['settings']) => {
     if (!s) return;
     setDomain(s.TARGET_DOMAIN || 'Mixed');
-    setGenCandidates(s.GENERATE_CANDIDATES || 20);
-    setTargetQualified(s.TARGET_BATCH_SIZE || 3);
-    setMaxRevisions(s.MAX_REVISIONS_PER_TASK || 10);
+    setGenCandidates(s.GENERATE_CANDIDATES || 4);
+    setTargetQualified(s.TARGET_BATCH_SIZE || 2);
+    setMaxRevisions(s.MAX_REVISIONS_PER_TASK || 4);
     setDesignWorkers(s.CONCURRENT_DESIGN_WORKERS || 2);
     setBuilders(s.CONCURRENT_BUILDERS || 2);
     setCalibWorkers(s.CALIBRATION_WORKERS || 2);
-    setPerfGraders(s.PERFORMANCE_GRADERS || 1);
+    setPerfGraders(s.PERFORMANCE_GRADERS || 3);
     setMaxHours(s.MAX_RUNTIME_HOURS || 24);
     setMaxTokens(s.MAX_TOKEN_BUDGET || 5000000);
     setMaxCost(s.MAX_COST_USD || 50);
@@ -318,6 +358,8 @@ export default function App() {
     setMutationKillFloor(s.MUTATION_KILL_FLOOR ?? 0.67);
     setBlindPassThreshold(s.BLIND_PASS_THRESHOLD ?? 0.34);
     setStallTimeoutSec(s.STALL_TIMEOUT_SEC ?? 300);
+    setLlmTimeoutSec(s.LLM_TIMEOUT_SEC ?? 120);
+    setIdeaTemplate(s.IDEA_TEMPLATE || '');
 
     setBaseUrl(s.OPENAI_BASE_URL || 'https://token.sensenova.ai/v1');
     setDesignModel(s.DESIGN_MODEL || 'sensenova-6.8-flash');
@@ -377,6 +419,7 @@ export default function App() {
     }
   };
 
+
   // Steady board/metrics poll — independent of selected candidate.
   useEffect(() => {
     void refreshStatus();
@@ -417,7 +460,31 @@ export default function App() {
     MUTATION_KILL_FLOOR: mutationKillFloor,
     BLIND_PASS_THRESHOLD: blindPassThreshold,
     STALL_TIMEOUT_SEC: stallTimeoutSec,
+    LLM_TIMEOUT_SEC: llmTimeoutSec,
+    IDEA_TEMPLATE: ideaTemplate,
   });
+
+  const handleApplyFastHardPreset = () => {
+    setGenCandidates(4);
+    setTargetQualified(2);
+    setMaxRevisions(4);
+    setDesignWorkers(2);
+    setBuilders(2);
+    setCalibWorkers(2);
+    setPerfGraders(3);
+    setBuildTeamMode('parallel');
+    setStallTimeoutSec(300);
+    setLlmTimeoutSec(120);
+    if (!statusData?.preflight?.ok && !customGradeCmd.trim()) {
+      setCustomGradeCmd('python3 engine/local_grader.py {task_dir} {agent_mode}');
+    }
+    notify('Applied 10-15 min Fast-Hard preset (4 candidates, 2 builders, 3 parallel graders, 120s LLM timeout).');
+  };
+
+  const handlePreFillIdeaTemplate = () => {
+    setIdeaTemplate(DEFAULT_IDEA_TEMPLATE);
+    notify('Pre-filled Hard Harbor Idea Blueprint template — edit your idea or start directly.');
+  };
 
   const postAction = async (url: string, body?: unknown) => {
     const r = await fetch(url, {
@@ -557,6 +624,46 @@ export default function App() {
     }
   };
 
+  const handleSyncLocalSamples = async () => {
+    setSamplesBusy(true);
+    try {
+      const r = await fetch('/api/exemplars/sync', { method: 'POST' });
+      const d = (await r.json().catch(() => ({}))) as {
+        detail?: string;
+        imported_count?: number;
+      };
+      if (!r.ok) {
+        throw new Error(d.detail || `Sync failed (${r.status})`);
+      }
+      notify(`Synced ${d.imported_count ?? 0} local reference sample(s).`);
+      await refreshStatus();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Failed to sync local samples', true);
+    } finally {
+      setSamplesBusy(false);
+    }
+  };
+
+  const handleDeleteExemplar = async (exemplarId: string) => {
+    setConfirmDeleteExemplarId('');
+    try {
+      const r = await fetch(`/api/exemplars/${encodeURIComponent(exemplarId)}`, {
+        method: 'DELETE',
+      });
+      if (!r.ok) {
+        const d = (await r.json().catch(() => ({}))) as { detail?: string };
+        throw new Error(d.detail || 'Delete failed');
+      }
+      if (exemplarPreview?.exemplarId === exemplarId) {
+        setExemplarPreview(null);
+      }
+      notify('Removed exemplar from factory memory.');
+      await refreshStatus();
+    } catch (e) {
+      notify(e instanceof Error ? e.message : 'Failed to remove exemplar', true);
+    }
+  };
+
   const batch = statusData?.batch;
   const stats = statusData?.stats;
   const worker = statusData?.worker;
@@ -687,7 +794,11 @@ export default function App() {
             [
               ['autopilot', 'Autopilot & Funnel Board', Zap],
               ['inspector', 'Candidate Inspector (14 Views)', FileCode2],
-              ['memory', 'Learning Memory & Interventions', BookOpen],
+              [
+                'memory',
+                `Learning Memory & Samples (${statusData?.accepted_exemplars?.length ?? 0})`,
+                BookOpen,
+              ],
               ['settings', 'Models & Env Settings', Settings2],
             ] as const
           ).map(([key, label, Icon]) => (
@@ -747,7 +858,23 @@ export default function App() {
           <div className="space-y-4">
             <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
               <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                <h2 className="font-bold text-sm">One-Click 24/7 Autopilot Batch Configurator</h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="font-bold text-sm">One-Click 24/7 Autopilot Batch Configurator</h2>
+                  <button
+                    type="button"
+                    onClick={() => setTab('memory')}
+                    className="px-2 py-0.5 rounded bg-blue-500/15 border border-blue-500/40 text-blue-200 font-mono text-[11px] cursor-pointer hover:bg-blue-500/25"
+                  >
+                    Reference Samples: {statusData?.accepted_exemplars?.length ?? 0} active
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleApplyFastHardPreset}
+                    className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-200 font-mono text-[11px] cursor-pointer hover:bg-emerald-500/25"
+                  >
+                    Apply 10–15m Fast-Hard Preset
+                  </button>
+                </div>
                 <span className="font-mono text-xs text-[#8b9bb4]">
                   {worker?.current_action || 'Idle'}
                 </span>
@@ -972,6 +1099,39 @@ export default function App() {
                     className="w-full bg-[#141c2c] border border-[#233047] rounded px-2.5 py-1.5 text-xs font-mono"
                   />
                 </div>
+              </div>
+
+              <div className="mt-4 bg-[#141c2c]/60 border border-[#233047] rounded-md p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                  <label className="text-[11px] uppercase text-[#8b9bb4] font-semibold">
+                    New Task Idea Blueprint (Optional — Pre-filled Template or Custom Idea)
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={handlePreFillIdeaTemplate}
+                      className="px-2.5 py-1 rounded bg-blue-500/15 border border-blue-500/40 text-blue-200 hover:bg-blue-500/25 text-[11px] font-semibold cursor-pointer"
+                    >
+                      Pre-Fill Hard Idea Template
+                    </button>
+                    {ideaTemplate && (
+                      <button
+                        type="button"
+                        onClick={() => setIdeaTemplate('')}
+                        className="px-2.5 py-1 rounded bg-[#0e1420] border border-[#233047] text-[#8b9bb4] hover:text-white text-[11px] cursor-pointer"
+                      >
+                        Clear (Autonomous Mining)
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <textarea
+                  rows={4}
+                  value={ideaTemplate}
+                  onChange={(e) => setIdeaTemplate(e.target.value)}
+                  placeholder="Leave blank for autonomous idea mining from your 5 reference samples, or click 'Pre-Fill Hard Idea Template' to drop in a custom task idea and skip brainstorming."
+                  className="w-full bg-[#0a0f18] border border-[#233047] rounded px-3 py-2 text-xs font-mono text-[#e6edf7] placeholder:text-[#64748b]"
+                />
               </div>
 
               <div className="flex flex-wrap gap-2 mt-4">
@@ -1376,9 +1536,149 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 3: LEARNING MEMORY */}
+        {/* TAB 3: LEARNING MEMORY & REFERENCE TASK SAMPLES */}
         {tab === 'memory' && (
           <div className="space-y-4">
+            <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <div>
+                  <h2 className="font-bold text-sm flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-emerald-400" />
+                    Accepted Reference Task Samples (Local Library)
+                  </h2>
+                  <p className="text-xs text-[#8b9bb4] mt-0.5">
+                    Bundled accepted hard tasks in <code className="font-mono text-[#c9d4e5]">exemplars/</code> automatically supply Harbor structure blueprints and promoted patterns to Design, Spec, Reference, Cases, and Verifier prompts.
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleSyncLocalSamples}
+                  disabled={samplesBusy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-[#141c2c] hover:bg-[#1b263b] border border-[#233047] text-xs font-semibold cursor-pointer disabled:opacity-50"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  {samplesBusy ? 'Syncing...' : 'Reload Local Samples'}
+                </button>
+              </div>
+
+              {(statusData?.accepted_exemplars ?? []).length === 0 && (
+                <div className="py-4 text-xs text-[#8b9bb4]">
+                  No reference samples loaded yet. Place task directories in <code className="font-mono">exemplars/</code> and click Reload Local Samples.
+                </div>
+              )}
+
+              {(statusData?.accepted_exemplars ?? []).length > 0 && (
+                <div className="mt-4 overflow-x-auto">
+                  <table className="w-full text-left border-collapse text-xs">
+                    <thead>
+                      <tr className="border-b border-[#233047] text-[#8b9bb4] uppercase text-[11px]">
+                        <th className="py-2 px-2">Exemplar Task</th>
+                        <th className="py-2 px-2">Domain</th>
+                        <th className="py-2 px-2">Format Blueprint</th>
+                        <th className="py-2 px-2">Files</th>
+                        <th className="py-2 px-2">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(statusData?.accepted_exemplars ?? []).map((ex) => {
+                        let files: string[] = [];
+                        try {
+                          files = JSON.parse(ex.file_list_json || '[]') as string[];
+                        } catch {
+                          files = [];
+                        }
+                        return (
+                          <tr key={ex.exemplar_id} className="border-b border-[#233047]/60 align-top">
+                            <td className="py-2 px-2 font-mono font-semibold text-emerald-300">
+                              {ex.task_name}
+                            </td>
+                            <td className="py-2 px-2 font-mono">{ex.domain}</td>
+                            <td className="py-2 px-2 text-[#c9d4e5] max-w-md whitespace-pre-wrap font-mono text-[11px]">
+                              {ex.format_blueprint.slice(0, 220)}
+                            </td>
+                            <td className="py-2 px-2">
+                              <div className="flex flex-wrap gap-1">
+                                {files.slice(0, 6).map((fp) => (
+                                  <button
+                                    key={fp}
+                                    type="button"
+                                    onClick={async () => {
+                                      const r = await fetch(
+                                        `/api/exemplars/${encodeURIComponent(ex.exemplar_id)}/file?path=${encodeURIComponent(fp)}`,
+                                      );
+                                      if (r.ok) {
+                                        const data = (await r.json()) as { path: string; content: string };
+                                        setExemplarPreview({
+                                          exemplarId: ex.exemplar_id,
+                                          taskName: ex.task_name,
+                                          path: data.path,
+                                          content: data.content,
+                                        });
+                                      }
+                                    }}
+                                    className="px-1.5 py-0.5 rounded bg-[#141c2c] border border-[#233047] font-mono text-[10px] hover:border-blue-500 cursor-pointer"
+                                  >
+                                    {fp}
+                                  </button>
+                                ))}
+                              </div>
+                            </td>
+                            <td className="py-2 px-2">
+                              {confirmDeleteExemplarId === ex.exemplar_id ? (
+                                <span className="inline-flex gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteExemplar(ex.exemplar_id)}
+                                    className="px-2 py-0.5 rounded bg-rose-600 text-white font-bold text-[10px] cursor-pointer"
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteExemplarId('')}
+                                    className="px-2 py-0.5 rounded bg-[#141c2c] border border-[#233047] text-[10px] cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                </span>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteExemplarId(ex.exemplar_id)}
+                                  className="px-2 py-0.5 rounded bg-[#141c2c] border border-[#233047] text-rose-300 hover:border-rose-500 text-[10px] cursor-pointer"
+                                >
+                                  Remove
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+
+              {exemplarPreview && (
+                <div className="mt-3 bg-[#04070c] border border-[#233047] rounded p-3">
+                  <div className="flex items-center justify-between text-xs font-mono mb-2">
+                    <span>
+                      {exemplarPreview.taskName} / {exemplarPreview.path}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setExemplarPreview(null)}
+                      className="text-[#8b9bb4] hover:text-white cursor-pointer"
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <pre className="font-mono text-[11px] max-h-56 overflow-auto">{exemplarPreview.content}</pre>
+                </div>
+              )}
+            </section>
+
             <section className="bg-[#0e1420] border border-[#233047] rounded-lg p-4">
               <h2 className="font-bold text-sm mb-3">Symptom &rarr; Intervention &rarr; Outcome Ledger</h2>
               <table className="w-full text-left border-collapse text-xs">
@@ -1510,6 +1810,18 @@ export default function App() {
                   value={proxyModels}
                   onChange={(e) => setProxyModels(e.target.value)}
                   className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] uppercase text-[#8b9bb4] mb-1">LLM_TIMEOUT_SEC</label>
+                <input
+                  type="number"
+                  min={30}
+                  max={600}
+                  step={15}
+                  value={llmTimeoutSec}
+                  onChange={(e) => setLlmTimeoutSec(Number(e.target.value))}
+                  className="w-full bg-[#141c2c] border border-[#233047] rounded px-3 py-2 text-xs font-mono"
                 />
               </div>
               <div className="flex flex-col gap-2 pt-3 text-xs">

@@ -1,0 +1,26 @@
+schema_version = "1.4"
+artifacts = []
+
+[task]
+name = "sample/exact-coating-map"
+version = "1.0.1"
+authors = [{ name = "Undisclosed" }]
+
+[metadata]
+difficulty = "hard"
+category = "algorithms"
+tags = ["computational-geometry", "exact-arithmetic", "versioned-state", "python-stdlib"]
+
+[verifier]
+timeout_sec = 900.0
+
+[agent]
+timeout_sec = 5400.0
+
+[environment]
+network_mode = "no-network"
+allow_internet = false
+build_timeout_sec = 900.0
+cpus = 2
+memory_mb = 4096
+

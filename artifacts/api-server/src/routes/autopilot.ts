@@ -27,6 +27,9 @@ const DB_PATH = path.resolve(
 const SCRATCH_ROOT = path.resolve(process.env["FACTORY_SCRATCH_DIR"] || path.join(REPO_ROOT, "scratch"));
 const TASKS_ROOT = path.resolve(process.env["FACTORY_TASKS_DIR"] || path.join(REPO_ROOT, "tasks"));
 const EXPORTS_ROOT = path.resolve(process.env["FACTORY_EXPORTS_DIR"] || path.join(REPO_ROOT, "exports"));
+const EXEMPLARS_ROOT = path.resolve(
+  process.env["FACTORY_EXEMPLARS_DIR"] || path.join(REPO_ROOT, "exemplars"),
+);
 
 const STEPS_CATALOG = [
   { step: 1, stage: "DESIGNING", label: "Generate concepts" },
@@ -100,6 +103,7 @@ function getDb(): SqliteDb {
       status TEXT NOT NULL DEFAULT 'RUNNING',
       stop_reason TEXT NOT NULL DEFAULT '',
       elapsed_sec REAL NOT NULL DEFAULT 0.0,
+      idea_template TEXT NOT NULL DEFAULT '',
       started_at TEXT NOT NULL,
       updated_at TEXT NOT NULL
     );
@@ -252,7 +256,30 @@ function getDb(): SqliteDb {
       message TEXT NOT NULL,
       created_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS accepted_exemplars (
+      exemplar_id TEXT PRIMARY KEY,
+      task_name TEXT NOT NULL UNIQUE,
+      domain TEXT NOT NULL DEFAULT 'Systems',
+      source TEXT NOT NULL DEFAULT 'gdrive',
+      drive_folder_id TEXT NOT NULL DEFAULT '',
+      drive_file_id TEXT NOT NULL DEFAULT '',
+      local_dir TEXT NOT NULL DEFAULT '',
+      instruction_excerpt TEXT NOT NULL DEFAULT '',
+      format_blueprint TEXT NOT NULL DEFAULT '',
+      difficulty_clusters_json TEXT NOT NULL DEFAULT '[]',
+      file_list_json TEXT NOT NULL DEFAULT '[]',
+      imported_at TEXT NOT NULL
+    );
   `);
+
+  const batchCols = db
+    .prepare(`PRAGMA table_info(batches)`)
+    .all()
+    .map((r) => String(r.name));
+  if (!batchCols.includes("idea_template")) {
+    db.exec(`ALTER TABLE batches ADD COLUMN idea_template TEXT NOT NULL DEFAULT ''`);
+  }
 
   const taskCols = db
     .prepare(`PRAGMA table_info(tasks)`)
@@ -433,13 +460,13 @@ function readSettings() {
     ),
     PROXY_MODELS: envStr("PROXY_MODELS", "sensenova-6.8-flash-lite"),
     TARGET_DOMAIN: envStr("TARGET_DOMAIN", "Mixed"),
-    GENERATE_CANDIDATES: Math.max(1, envInt("GENERATE_CANDIDATES", 10)),
-    TARGET_BATCH_SIZE: Math.max(1, envInt("TARGET_BATCH_SIZE", 3)),
-    MAX_REVISIONS_PER_TASK: Math.max(1, envInt("MAX_REVISIONS_PER_TASK", 6)),
+    GENERATE_CANDIDATES: Math.max(1, envInt("GENERATE_CANDIDATES", 4)),
+    TARGET_BATCH_SIZE: Math.max(1, envInt("TARGET_BATCH_SIZE", 2)),
+    MAX_REVISIONS_PER_TASK: Math.max(1, envInt("MAX_REVISIONS_PER_TASK", 4)),
     CONCURRENT_DESIGN_WORKERS: Math.max(1, Math.min(keyCap, envInt("CONCURRENT_DESIGN_WORKERS", 2))),
     CONCURRENT_BUILDERS: Math.max(1, Math.min(8, envInt("CONCURRENT_BUILDERS", 2))),
-    CALIBRATION_WORKERS: Math.max(1, Math.min(8, envInt("CALIBRATION_WORKERS", 3))),
-    PERFORMANCE_GRADERS: Math.max(1, envInt("PERFORMANCE_GRADERS", 1)),
+    CALIBRATION_WORKERS: Math.max(1, Math.min(8, envInt("CALIBRATION_WORKERS", 2))),
+    PERFORMANCE_GRADERS: Math.max(1, envInt("PERFORMANCE_GRADERS", 3)),
     MAX_RUNTIME_HOURS: Math.max(0.1, envFloat("MAX_RUNTIME_HOURS", 24)),
     MAX_TOKEN_BUDGET: Math.max(10000, envInt("MAX_TOKEN_BUDGET", 5000000)),
     MAX_COST_USD: Math.max(0.5, envFloat("MAX_COST_USD", 50.0)),
@@ -453,6 +480,8 @@ function readSettings() {
     BLIND_PASS_THRESHOLD: envFloat("BLIND_PASS_THRESHOLD", 0.34),
     CRITIC_PASS_THRESHOLD: envFloat("CRITIC_PASS_THRESHOLD", 0.5),
     STALL_TIMEOUT_SEC: envInt("STALL_TIMEOUT_SEC", 300),
+    LLM_TIMEOUT_SEC: envInt("LLM_TIMEOUT_SEC", 120),
+    IDEA_TEMPLATE: envStr("IDEA_TEMPLATE", ""),
     FACTORY_MOCK_LLM: envBool("FACTORY_MOCK_LLM", false),
   };
 }
@@ -721,23 +750,7 @@ class NodeAutopilotController {
   }
 
   private resolvePythonBin(): string {
-    const candidates = [
-      path.join(REPO_ROOT, ".venv", "Scripts", "python.exe"),
-      path.join(REPO_ROOT, ".venv", "bin", "python"),
-      process.platform === "win32" ? "python" : "python3",
-    ];
-    for (const p of candidates) {
-      try {
-        if (p === "python" || p === "python3") {
-          execFileSync(process.platform === "win32" ? "where.exe" : "which", [p], { stdio: "ignore" });
-          return p;
-        }
-        if (fs.existsSync(p)) return p;
-      } catch {
-        // try next
-      }
-    }
-    throw new Error("Python 3.11+ runtime not found");
+    return resolvePythonBin();
   }
 
   private async runEngineBatch(batchId: string, resume: boolean): Promise<void> {
@@ -819,6 +832,8 @@ class NodeAutopilotController {
       "MUTATION_KILL_FLOOR",
       "BLIND_PASS_THRESHOLD",
       "STALL_TIMEOUT_SEC",
+      "LLM_TIMEOUT_SEC",
+      "IDEA_TEMPLATE",
     ]) {
       if (body[k] !== undefined && body[k] !== null) {
         patch[k] = String(body[k]);
@@ -863,8 +878,8 @@ class NodeAutopilotController {
           repository_name, model_profile, blind_models_csv, proxy_models_csv,
           auto_package, auto_zip, auto_git_push, custom_grade_cmd,
           tokens_used, prompt_tokens, completion_tokens, estimated_cost_usd,
-          status, stop_reason, elapsed_sec, started_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0.0, 'RUNNING', '', 0.0, ?, ?)`,
+          status, stop_reason, elapsed_sec, idea_template, started_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0.0, 'RUNNING', '', 0.0, ?, ?, ?)`,
       ).run(
         batchId,
         batchName,
@@ -887,6 +902,7 @@ class NodeAutopilotController {
         s.AUTO_ZIP ? 1 : 0,
         s.AUTO_GIT_PUSH ? 1 : 0,
         s.CUSTOM_GRADE_CMD,
+        s.IDEA_TEMPLATE,
         now,
         now,
       );
@@ -959,8 +975,8 @@ class NodeAutopilotController {
               repository_name, model_profile, blind_models_csv, proxy_models_csv,
               auto_package, auto_zip, auto_git_push, custom_grade_cmd,
               tokens_used, prompt_tokens, completion_tokens, estimated_cost_usd,
-              status, stop_reason, elapsed_sec, started_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0.0, 'RUNNING', '', 0.0, ?, ?)`,
+              status, stop_reason, elapsed_sec, idea_template, started_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0.0, 'RUNNING', '', 0.0, ?, ?, ?)`,
           )
           .run(
             nextId,
@@ -984,6 +1000,7 @@ class NodeAutopilotController {
             s.AUTO_ZIP ? 1 : 0,
             s.AUTO_GIT_PUSH ? 1 : 0,
             s.CUSTOM_GRADE_CMD,
+            s.IDEA_TEMPLATE,
             now,
             now,
           );
@@ -1003,6 +1020,26 @@ class NodeAutopilotController {
       }
     }
   }
+}
+
+function resolvePythonBin(): string {
+  const candidates = [
+    path.join(REPO_ROOT, ".venv", "Scripts", "python.exe"),
+    path.join(REPO_ROOT, ".venv", "bin", "python"),
+    process.platform === "win32" ? "python" : "python3",
+  ];
+  for (const p of candidates) {
+    try {
+      if (p === "python" || p === "python3") {
+        execFileSync(process.platform === "win32" ? "where.exe" : "which", [p], { stdio: "ignore" });
+        return p;
+      }
+      if (fs.existsSync(p)) return p;
+    } catch {
+      // try next
+    }
+  }
+  throw new Error("Python 3.11+ runtime not found");
 }
 
 // Initialize DB & crash recovery on boot
@@ -1095,6 +1132,9 @@ function buildStatusPayload(batchIdQuery = "") {
         `SELECT * FROM learned_patterns ORDER BY COALESCE(weight_score, 1.0) DESC, success_count DESC, times_triggered DESC LIMIT 80`,
       )
       .all(),
+    accepted_exemplars: db
+      .prepare(`SELECT * FROM accepted_exemplars ORDER BY imported_at DESC LIMIT 80`)
+      .all(),
   };
 }
 
@@ -1143,6 +1183,8 @@ router.post("/settings", (req: Request, res: Response) => {
     "BLIND_PASS_THRESHOLD",
     "CRITIC_PASS_THRESHOLD",
     "STALL_TIMEOUT_SEC",
+    "LLM_TIMEOUT_SEC",
+    "IDEA_TEMPLATE",
   ]) {
     if (b[k] !== undefined && b[k] !== null) updates[k] = String(b[k]).trim();
   }
@@ -1334,6 +1376,109 @@ router.get("/export", (_req: Request, res: Response) => {
     return;
   }
   res.status(404).json({ detail: "No qualified tasks bundle exported yet." });
+});
+
+function syncLocalExemplars(): { imported_count?: number; skipped?: string[] } {
+  if (!fs.existsSync(EXEMPLARS_ROOT)) return { imported_count: 0, skipped: [] };
+  const pythonBin = resolvePythonBin();
+  const out = execFileSync(pythonBin, ["-m", "engine.exemplars", "--sync-local", "--source", "reference-sample"], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      FACTORY_DB_PATH: DB_PATH,
+      FACTORY_ENV_PATH: ENV_PATH,
+      FACTORY_EXEMPLARS_DIR: EXEMPLARS_ROOT,
+      PYTHONUTF8: "1",
+    },
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  return JSON.parse(out.trim().split(/\r?\n/).pop() || "{}") as {
+    imported_count?: number;
+    skipped?: string[];
+  };
+}
+
+try {
+  const db = getDb();
+  const cnt = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM accepted_exemplars`).get()?.cnt || 0);
+  if (cnt === 0 && fs.existsSync(EXEMPLARS_ROOT) && fs.readdirSync(EXEMPLARS_ROOT).length > 0) {
+    syncLocalExemplars();
+  }
+} catch {
+  // best-effort boot sync of local reference samples
+}
+
+router.get("/exemplars", (_req: Request, res: Response) => {
+  const db = getDb();
+  const rows = db.prepare(`SELECT * FROM accepted_exemplars ORDER BY imported_at DESC LIMIT 80`).all();
+  res.json({ exemplars: rows });
+});
+
+router.post("/exemplars/sync", (_req: Request, res: Response) => {
+  try {
+    const parsed = syncLocalExemplars();
+    logActivity(`Synced ${parsed.imported_count ?? 0} local reference task sample(s) from exemplars/.`, {
+      level: "SUCCESS",
+    });
+    res.json(parsed);
+  } catch (err) {
+    res.status(500).json({
+      detail: err instanceof Error ? err.message : "Failed to sync local reference samples",
+    });
+  }
+});
+
+router.delete("/exemplars/:exemplarId", (req: Request, res: Response) => {
+  const exemplarId = String(req.params.exemplarId || "");
+  if (!/^[A-Za-z0-9._-]+$/.test(exemplarId)) {
+    res.status(400).json({ detail: "Invalid exemplar_id" });
+    return;
+  }
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT exemplar_id, task_name, local_dir FROM accepted_exemplars WHERE exemplar_id = ?`)
+    .get(exemplarId);
+  if (!row) {
+    res.status(404).json({ detail: "Exemplar not found" });
+    return;
+  }
+  db.prepare(`DELETE FROM accepted_exemplars WHERE exemplar_id = ?`).run(exemplarId);
+  const localDir = path.resolve(String(row.local_dir || ""));
+  if (localDir.startsWith(EXEMPLARS_ROOT + path.sep) && fs.existsSync(localDir)) {
+    fs.rmSync(localDir, { recursive: true, force: true });
+  }
+  logActivity(`Removed reference sample ${row.task_name} from local exemplar library.`, { level: "WARN" });
+  res.json({ deleted: true, exemplar_id: exemplarId });
+});
+
+router.get("/exemplars/:exemplarId/file", (req: Request, res: Response) => {
+  const exemplarId = String(req.params.exemplarId || "");
+  const relPath = String(req.query.path || "");
+  if (!/^[A-Za-z0-9._-]+$/.test(exemplarId) || !relPath) {
+    res.status(400).json({ detail: "Invalid exemplar_id or path" });
+    return;
+  }
+  const db = getDb();
+  const row = db
+    .prepare(`SELECT local_dir FROM accepted_exemplars WHERE exemplar_id = ?`)
+    .get(exemplarId);
+  if (!row || !row.local_dir) {
+    res.status(404).json({ detail: "Exemplar not found" });
+    return;
+  }
+  const baseDir = path.resolve(String(row.local_dir));
+  const resolved = path.resolve(baseDir, relPath);
+  if (
+    !baseDir.startsWith(EXEMPLARS_ROOT + path.sep) ||
+    !resolved.startsWith(baseDir + path.sep) ||
+    !fs.existsSync(resolved) ||
+    !fs.statSync(resolved).isFile()
+  ) {
+    res.status(403).json({ detail: "Invalid or missing exemplar file path" });
+    return;
+  }
+  res.json({ path: relPath, content: fs.readFileSync(resolved, "utf8").slice(0, 120_000) });
 });
 
 export default router;
